@@ -1,0 +1,20 @@
+// EnemyAIAction_Reinforce.h - 支援/防守：我方城池受威胁时调兵回防（进军入城增援）
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "EnemyAIAction.h"
+#include "EnemyAIAction_Reinforce.generated.h"
+
+UCLASS(Blueprintable)
+class UEnemyAIActionReinforce : public UEnemyAIAction
+{
+	GENERATED_BODY()
+
+public:
+	// 有书 + 存在 DefendRange 内受威胁的己城 + 有作战单位 → 高分（高于攻城，老家告急优先保命）
+	virtual float Score(const FEnemyAITurn& T) const override;
+
+	// 取单位 → 进军入城增援最薄弱的受威胁己城。成功占 1 书
+	virtual bool Execute(FEnemyAITurn& T) override;
+};

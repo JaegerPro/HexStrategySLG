@@ -1,0 +1,43 @@
+# ============================================================
+# 二进制资产标记为 binary，禁止 git 做行尾转换 / diff / 合并
+# （uasset 一旦被当文本转换行尾会直接损坏，必须显式声明）
+# ============================================================
+
+*.uasset binary
+*.umap binary
+*.uexp binary
+*.ubulk binary
+*.ufont binary
+*.uplugin binary
+
+# 媒体资源
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.tga binary
+*.bmp binary
+*.exr binary
+*.hdr binary
+*.psd binary
+*.tif binary
+*.tiff binary
+*.wav binary
+*.mp3 binary
+*.ogg binary
+*.mp4 binary
+*.mov binary
+*.fbx binary
+*.ttf binary
+*.otf binary
+
+# 源码与配置：不做行尾强制转换，沿用系统 core.autocrlf
+# （项目现有文件 LF/CRLF 混用，强行统一会产生大量无意义 diff）
+*.h     text
+*.hpp   text
+*.cpp   text
+*.inl   text
+*.cs    text
+*.md    text
+*.uproject  text
+*.bat   text
+*.py    text

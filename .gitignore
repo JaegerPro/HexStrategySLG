@@ -1,0 +1,66 @@
+# ============================================================
+# Unreal Engine 5 · DreamProject
+# 原则：只入库"人写的 / 引擎要用的资产"，生成物一律忽略
+# ============================================================
+
+# ---- 引擎生成目录（绝不入库，体积大头）----
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/
+Build/
+
+# ---- 编译中间产物 ----
+*.obj
+*.ilk
+*.pdb
+*.ipdb
+*.iobj
+*.pch
+*.tlog
+*.exp
+*.lib
+*.mod
+
+# ---- UBT / UHT 生成的响应文件与清单 ----
+*.rsp
+*.target.json
+*.modules.json
+*.abi.json
+
+# ---- 日志与临时文件 ----
+*.log
+*.tmp
+*.swp
+GenClangDB.log
+compile_commands.json
+
+# ---- clangd / clang-tidy 缓存 ----
+.cache/
+.clangd/
+
+# ---- IDE / 编辑器 ----
+.vs/
+.vsconfig
+.idea/
+.vscode/
+*.suo
+*.user
+*.userprefs
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.opendb
+*.opensdf
+*.sdf
+*.cachefile
+
+# ---- 操作系统 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+
+# ---- 崩溃转储 ----
+*.dmp
+*.mdmp
