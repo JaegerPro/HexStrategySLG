@@ -62,6 +62,27 @@
 - `[Callable] SetHighlight(SourceId,Tiles,Color) / SetHighlightSingle / ClearSource / ClearAll`
 - ⚠️ 全游戏唯一写高光的子系统；别处勿直接调 `HighlightTile`。
 
+### UDiplomacySubsystem（外交，World 级）
+- 关系：`[Callable] SetAlly / SetWar / BreakRelation / ResetDiplomacy`
+- 结盟提议（须对方接受）：`[Callable] ProposeAlly / AcceptAlly / RejectAlly / ExpireProposals`
+- `[Pure] GetRelation / AreAllied / AreAtWar / IsHostileFaction / HasPendingAllyProposal / GetProposalsTo / GetRelations / GetFactionRelationsSummary / IsFactionAlive`
+- 冷却：`[Pure] IsInAllyCooldown / IsInRelationCooldown / GetRelationCooldownRemaining`
+- 阵营视觉（UI 与染色统一来源）：`[Pure] GetFactionColor / GetFactionPaletteIndex / GetFactionDisplayName`
+- 消息（仅玩家相关）：`[Pure] GetMessages / GetUnreadMessageCount`；`[Callable] MarkMessageRead / DismissMessage / ClearMessages`
+- 事件流（调试全量含 AI）：`[Pure] GetDiplomacyLogLast / GetDiplomacyLogText`；`[Callable] AppendDiplomacyLog / ClearDiplomacyLog`
+- `[Assignable] OnDiplomacyProposalSent / OnDiplomacyProposalResolved / OnDiplomacyRelationChanged / OnDiplomacyMessagesChanged / OnDiplomacyMessageAdded / OnDiplomacyLogChanged`
+- 枚举：`EHexRelation{Neutral,Allied,War}`、`EDiplomacyProposalType{Ally}`、`EDiplomacyMessageType`
+- 属性：`ProposalValidTurns(2)`、`AllyCooldownTurns(3)`、`RelationCooldownTurns(5)`、`DefaultRelation`、`InitialRelations`、`FactionPalette`、`MaxDiplomacyLog(200)`
+- ⚠️ `EHexRelation::Neutral`（关系）≠ `EHexFaction::Neutral`（中立方阵营），勿混。详见 `contracts/DiplomacySubsystem.contract.md`
+
+### UEnemyAISubsystem（敌方 AI 总指挥，World 级）
+- **只管调度与预算，行为逻辑全在 `UEnemyAIAction` 子类**；决策由 `TurnSubsystem::OnEnemyPhaseStart` 驱动
+- 行动集 `Actions`（`TArray<UEnemyAIAction*>`，**数组顺序即优先级**，蓝图可增删/重排）
+- 内置行为：`EnemyAIAction_CaptureCity`（攻城）/ `_HuntArmy`（攻军）/ `_Reinforce`（支援）/ `_Develop`（发展）/ `_Diplomacy`（外交）
+- 属性：`CommandBudget(4)`、`AIFrameBudgetMs(2.0)`、`AttackLine(0=自适应)`、`ReserveFraction(0.6)`、`MinReserve(1500)`、`MinLaunchForce(30)`、`SupplyRange(8)`、`EngageRange(3)`、`HuntRange(5)`、`DefendRange(4)`、`DefenseReserveFraction(0.5)`、`EmergencyReserveFraction(0.25)`、`EmergencyMinKeep(10)`、`DevelopCap(4)`、`DevelopBuildingType(Market)`、`MaxDevelopBuildings(2)`、`bAttackNeutral(true)`、`FactionPersonalities`
+- 共享查询见 `SubSystem/EnemyAIQueries.h`（`EnemyAI` 命名空间 free function，**非 UFUNCTION、蓝图不可见**）
+- ⚠️ 分帧执行 + 士兵对象池是为解决"同帧 spawn 大量士兵卡死"，**勿回退成同步循环**。详见 `contracts/EnemyAI.contract.md`
+
 ---
 
 ## Entity
@@ -96,6 +117,34 @@
 ### UArmySubsystem（军队管理，World 级）
 - `[Callable] ResolveMoveDestination→EHexMoveResolution` / `ResolveCombat` / `ResolveSiege` / `ResolveEnterCity`
 - 枚举：`EHexMoveResolution{Enter,StopAdjacent,BlockedAbort}`、`EHexOrderMode{MarchAvoid,Engage}`
+
+### UAutoAttackComponent（驻防建筑自动索敌攻击组件）
+- 自动在射程内索敌开火；**跳过已死单位**（尸体不再被打）
+- 选敌走 `HexMapSubsystem::FindHostileSoldiersInRange`（敌对判定经外交，不打盟友）
+
+### AHexBuilding（建筑实体）
+- 派生自 `AHexEntity`；易主时随城池重涂阵营色
+
+---
+
+## UI
+
+### UUIManagerSubsystem（层级 UI 栈管理器）
+- ⚠️ **GameInstance 级**（非 World 级）：关卡切换不重建；位于 `UI/` 但它是 Subsystem
+- 基类标 `Abstract` → 须在编辑器建 `BP_UIManager` 继承，业务钩子在 BP 里重写
+- 入栈：`[Callable] PushWidget(WidgetClass, ZOrder=0, OwnerActor=null) → UUserWidget*`
+- 出栈：`[Callable] PopWidget / PopToBase / ClearAllUI / SetTopWidgetVisibility`
+- 详情面板：`[Callable] ShowDetailFor(AHexEntity*) → UUserWidget*` / `HideDetail()`
+- `[Pure] PeekTop / GetStackDepth`
+- `[ImplementableEvent] OnWidgetPushed / OnWidgetPopped`
+- 属性：`MenuMap`、`DetailMap`（均 `EHexContentType → WidgetClass`）
+- 取用：`GetGameInstance()->GetSubsystem<UUIManagerSubsystem>()`
+
+### AHexBillboardRenderer（世界空间公告板渲染器）
+- 非 Widget：用 Canvas 绘制跟随世界物体的标记（血条 / 兵力数等）
+
+### Widget 类
+- `StrategyHUD` / `StrategyMainUI` / `StrategyUI` / `StrategyToastLayer` / `HexDetailUI` / `DiplomacyMessagePopup`
 
 ---
 

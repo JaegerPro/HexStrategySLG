@@ -23,13 +23,15 @@
 | 回合模块 agent | `SubSystem/TurnSubsystem.*` | 流式回合时钟 |
 | 交互模块 agent | `SubSystem/InteractionSubsystem.*` | 交互模式栈 |
 | 选中模块 agent | `SubSystem/SelectionSubsystem.*` | 选中 / 悬停状态 |
-| 地图门面 agent | `SubSystem/HexMapSubsystem.*` | 实体登记表 + 网格门面（核心，改签名需提案） |
-| 实体模块 agent | `Entity/*`（HexEntity / HexBuilding / HexCity）——**不含 HexSoldier** | 地图实体 |
-| 军队模块 agent | `Entity/HexSoldier.*`，及待建 `Entity/HexArmy.*` / `SubSystem/ArmySubsystem.*` | 士兵/单位（移动、战斗、血量、回合重置、编组）。见 `contracts/Army.contract.md` |
-| 高光模块 agent | `SubSystem/HighlightSubsystem.*` | 高光协调器（World 级，唯一写 HISM 槽1） |
+| 地图门面 agent | `SubSystem/HexMapSubsystem.*` | 实体登记表 + 网格门面（核心，改签名需提案）。见 `contracts/HexMapSubsystem.contract.md` |
+| 外交模块 agent | `SubSystem/DiplomacySubsystem.*` | 阵营关系 / 结盟提议 / 消息与事件流。见 `contracts/DiplomacySubsystem.contract.md` |
+| 敌方 AI 模块 agent | `SubSystem/EnemyAISubsystem.*`, `SubSystem/EnemyAIAction.h/.cpp`, `SubSystem/EnemyAIAction_*.h/.cpp`, `SubSystem/EnemyAIQueries.*` | 敌方决策总指挥 + 行为子类 + 共享查询。见 `contracts/EnemyAI.contract.md` |
+| 实体模块 agent | `Entity/*` ——**不含 `HexSoldier.*` 与 `TroopVisualComponent.*`**（含 `HexEntity` / `HexCity` / `HexBuilding` / `AutoAttackComponent`） | 地图实体与驻防索敌组件 |
+| 军队模块 agent | `Entity/HexSoldier.*`, `Entity/TroopVisualComponent.*`，及待建 `Entity/HexArmy.*` / `SubSystem/ArmySubsystem.*` | 士兵/单位（移动、战斗、血量、回合重置、编组）+ 小兵视觉表现。见 `contracts/Army.contract.md` |
+| 高光模块 agent | `SubSystem/HighlightSubsystem.*` | 高光展示器（World 级，唯一写 HISM 槽1） |
 | 函数库模块 agent | `FunctionLibrary/*` | 蓝图函数库（如 HexMathLibrary） |
-| UI 模块 agent | `UI/*` | 界面相关 |
-| **架构守护者 / 用户（只读！）** | `Core/HexGridManager.*`, `Core/StrategyGameMode.*`, `Core/StrategyPawn.*`, `Core/StrategyPlayerController.*` | 共享基类 / 玩家层 / 总装入口 |
+| UI 模块 agent | `UI/*`（含 `UIManagerSubsystem.*` 与 `HexBillboardRenderer.*`） | 界面与层级 UI 栈。见 `contracts/UIManagerSubsystem.contract.md` |
+| **架构守护者 / 用户（只读！）** | `Core/HexGridManager.*`, `Core/StrategyGameMode.*`, `Core/StrategyPawn.*`, `Core/StrategyPlayerController.*`, `Core/VariantStrategyLog.*` | 共享基类 / 玩家层 / 总装入口 / 统一日志分类 |
 
 > 规则：agent **只写自己名下的 `.h`/`.cpp`**。上面"架构守护者"一行的文件**只能读、不能改签名**。
 > 要改必须先在对应契约 `## 待办/依赖` 提提案，等用户拍板。

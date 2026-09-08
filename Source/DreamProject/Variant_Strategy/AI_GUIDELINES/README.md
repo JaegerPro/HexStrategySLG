@@ -13,7 +13,8 @@
 | `MODULE_INDEX.md` | agent + **你** | 所有模块真实公开 API 速查表（= 你在蓝图里能搜到的节点） |
 | `CONTRIBUTING.md` | agent | 新模块怎么建、怎么暴露、怎么提依赖 |
 | `templates/module_contract.md` | agent | 模块契约模板（一个模块一份，声明它对外给什么、依赖别人什么、绝不碰什么） |
-| `contracts/*.contract.md` | agent | 现有模块契约（已给 Building / Turn 做样板） |
+| `contracts/*.contract.md` | agent | 各模块契约（一模块一份：对外给什么 / 依赖什么 / 绝不碰什么） |
+| `contracts/history/*.history.md` | **你**（复盘时才翻） | 契约变更史归档，**AI 默认不读**（契约本体只记当前状态） |
 
 另外还有自动加载钩子：仓库根 `.codebuddy/rules/variant_strategy_conventions/RULE.mdc`
 ——**你不用管它**，它会让 CodeBuddy 每次聊到 `Variant_Strategy` 代码时自动带上上面这些规矩。
