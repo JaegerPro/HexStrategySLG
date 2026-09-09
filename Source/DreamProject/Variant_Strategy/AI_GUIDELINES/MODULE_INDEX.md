@@ -80,7 +80,7 @@
 - 行动集 `Actions`（`TArray<UEnemyAIAction*>`，**数组顺序即优先级**，蓝图可增删/重排）
 - 内置行为：`EnemyAIAction_CaptureCity`（攻城）/ `_HuntArmy`（攻军）/ `_Reinforce`（支援）/ `_Develop`（发展）/ `_Diplomacy`（外交）
 - 属性：`CommandBudget(4)`、`AIFrameBudgetMs(2.0)`、`AttackLine(0=自适应)`、`ReserveFraction(0.6)`、`MinReserve(1500)`、`MinLaunchForce(30)`、`SupplyRange(8)`、`EngageRange(3)`、`HuntRange(5)`、`DefendRange(4)`、`DefenseReserveFraction(0.5)`、`EmergencyReserveFraction(0.25)`、`EmergencyMinKeep(10)`、`DevelopCap(4)`、`DevelopBuildingType(Market)`、`MaxDevelopBuildings(2)`、`bAttackNeutral(true)`、`FactionPersonalities`
-- 共享查询见 `SubSystem/EnemyAIQueries.h`（`EnemyAI` 命名空间 free function，**非 UFUNCTION、蓝图不可见**）
+- 共享查询见 `SubSystem/EnemyAI/EnemyAIQueries.h`（`EnemyAI` 命名空间 free function，**非 UFUNCTION、蓝图不可见**）
 - ⚠️ 分帧执行 + 士兵对象池是为解决"同帧 spawn 大量士兵卡死"，**勿回退成同步循环**。详见 `contracts/EnemyAI.contract.md`
 
 ---
@@ -130,7 +130,7 @@
 ## UI
 
 ### UUIManagerSubsystem（层级 UI 栈管理器）
-- ⚠️ **GameInstance 级**（非 World 级）：关卡切换不重建；位于 `UI/` 但它是 Subsystem
+- ⚠️ **GameInstance 级**（非 World 级）：关卡切换不重建；文件在 `SubSystem/`（它是子系统），但归 UI 模块所有
 - 基类标 `Abstract` → 须在编辑器建 `BP_UIManager` 继承，业务钩子在 BP 里重写
 - 入栈：`[Callable] PushWidget(WidgetClass, ZOrder=0, OwnerActor=null) → UUserWidget*`
 - 出栈：`[Callable] PopWidget / PopToBase / ClearAllUI / SetTopWidgetVisibility`

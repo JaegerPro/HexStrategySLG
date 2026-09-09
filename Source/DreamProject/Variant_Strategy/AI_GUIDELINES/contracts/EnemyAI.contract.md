@@ -5,7 +5,7 @@
 ## 元信息
 - 模块名：EnemyAI（总指挥 `UEnemyAISubsystem` + 行为 `UEnemyAIAction` 子类 + 查询命名空间 `EnemyAI`）
 - 负责 agent：敌方 AI 模块 agent
-- 文件夹 / 文件：`SubSystem/EnemyAISubsystem.*`、`SubSystem/EnemyAIAction.h/.cpp`、`SubSystem/EnemyAIAction_*.h/.cpp`、`SubSystem/EnemyAIQueries.*`
+- 文件夹 / 文件：`SubSystem/EnemyAI/*`（含 `EnemyAISubsystem` / `EnemyAIAction` 基类 / `EnemyAIAction_*` 行为子类 / `EnemyAIQueries`）
 - 基类：`UWorldSubsystem`（同时继承 `FTickableGameObject` 做分帧）
 - 最后更新：2026-09-08
 
@@ -46,4 +46,5 @@
 - [ ] `EnemyAIAction_Diplomacy` 与 `DiplomacySubsystem` 的接入深度待实跑验证。
 
 ## 变更记录
-- 2026-09-08 新建契约。此前本模块（含 12 个文件，占 SubSystem 一半）无任何契约、未登记 `MODULE_INDEX`、未进所有权表，本次补齐。
+- 2026-09-08 新建契约。此前本模块（16 个文件，占 SubSystem 近半）无任何契约、未登记 `MODULE_INDEX`、未进所有权表，本次补齐。
+- 2026-09-09 16 个 EnemyAI 文件整体搬入 `SubSystem/EnemyAI/`。组内互为相对 include，搬移不影响；`Build.cs` 已新增该目录的 include 路径。

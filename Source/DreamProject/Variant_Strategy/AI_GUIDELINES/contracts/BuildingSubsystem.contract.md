@@ -3,7 +3,7 @@
 ## 元信息
 - 模块名：BuildingSubsystem（建造系统）
 - 负责 agent：建造模块 agent
-- 文件夹 / 文件：`SubSystem/BuildingSubsystem.*`, `SubSystem/BuildPreview.*`
+- 文件夹 / 文件：`SubSystem/BuildingSubsystem.*`, `Entity/BuildPreview.*`
 - 基类：`UWorldSubsystem`
 - 最后更新：2026-07-23
 
@@ -23,7 +23,7 @@
 - 结构：`FBuildableInfo {BuildingClass, DisplayName}`、`FBuildableList {Buildings}`
 
 ## 伴随类：ABuildPreview（建造预览 Ghost）
-- 文件：`SubSystem/BuildPreview.*`（与本模块同文件夹，同属建造模块）
+- 文件：`Entity/BuildPreview.*`（是 Actor 故放 `Entity/`，仍属建造模块）
 - 基类：`AActor`，`UCLASS(Blueprintable)`
 - 用途：建造时光标处显示半透明 Ghost。无碰撞、默认空 mesh。
 - 用法：spawn 它 → 给 `PreviewMesh` 设上要建建筑的网格（半透明材质）→ 随光标移动 → 确认时销毁并 spawn 真建筑（用 `HexMapSubsystem::SpawnEntity`）。

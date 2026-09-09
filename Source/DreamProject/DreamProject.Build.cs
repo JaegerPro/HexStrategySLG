@@ -32,6 +32,7 @@ public class DreamProject : ModuleRules
 			"DreamProject/Variant_Strategy",
 			"DreamProject/Variant_Strategy/Core",
 			"DreamProject/Variant_Strategy/SubSystem",
+			"DreamProject/Variant_Strategy/SubSystem/EnemyAI",
 			"DreamProject/Variant_Strategy/Entity",
 			"DreamProject/Variant_Strategy/FunctionLibrary",
 			"DreamProject/Variant_Strategy/UI",

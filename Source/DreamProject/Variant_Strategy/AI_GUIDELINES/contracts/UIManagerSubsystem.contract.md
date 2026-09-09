@@ -5,7 +5,7 @@
 ## 元信息
 - 模块名：UIManagerSubsystem
 - 负责 agent：UI 模块 agent
-- 文件夹 / 文件：`UI/UIManagerSubsystem.*`
+- 文件夹 / 文件：`SubSystem/UIManagerSubsystem.*`（是子系统故放 `SubSystem/`，但**归 UI 模块 agent 所有**）
   > ⚠️ 本类是 Subsystem 但因历史原因放在 `UI/` 而非 `SubSystem/`，与 `CONTRIBUTING.md` §A 不一致。搬移需同步改 include 与本契约，见「待办」。
 - 基类：`UGameInstanceSubsystem`（注意：**不是** World 级，是 GameInstance 级 → 关卡切换不重建）
 - 最后更新：2026-09-08
@@ -36,7 +36,8 @@
 - 不把 `WidgetStack` / `DetailWidget` 私有成员暴露到蓝图。
 
 ## 待办 / 依赖
-- [ ] 位置不一致：本类是 Subsystem 却在 `UI/`。若将来统一搬去 `SubSystem/`，须同步改 `#include` 路径、本契约「文件夹」行与 `MODULE_INDEX.md`。
+- [ ] 暂无。（位置已于 2026-09-09 统一：本类搬至 `SubSystem/`）
 
 ## 变更记录
 - 2026-09-08 新建契约。此前无契约、未登记 `MODULE_INDEX`、未进所有权表，本次补齐。
+- 2026-09-09 本类从 `UI/` 搬至 `SubSystem/`（统一"子系统放 SubSystem/"）；`FunctionLibrary/GameGlobalLibrary.*` 的 include 同步改为 `SubSystem/UIManagerSubsystem.h`。

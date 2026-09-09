@@ -6,7 +6,7 @@
 ## 元信息
 - 模块名：<如 BuildingSubsystem>
 - 负责 agent：<如 建造模块 agent>
-- 文件夹 / 文件：<如 SubSystem/BuildingSubsystem.*, SubSystem/BuildPreview.*>
+- 文件夹 / 文件：<如 SubSystem/BuildingSubsystem.*, Entity/BuildPreview.*>
 - 基类：<如 UWorldSubsystem>
 - 最后更新：<YYYY-MM-DD>
 

@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "Kismet/GameplayStatics.h"   // 模板版需要，放头文件里 C++ 才能直接用
-#include "UIManagerSubsystem.h"
+#include "SubSystem/UIManagerSubsystem.h"
 #include "HexMathLibrary.h"            // FHexCoord
 #include "SelectionSubsystem.h"       // USelectionSubsystem / ESelectionSlot / FSelectionSlotData
 #include "GameGlobalLibrary.generated.h"
