@@ -3,6 +3,7 @@
 
 #include "DiplomacyMessagePopup.h"
 
+#include "HexCommandPlayerSubsystem.h"   // 回放中判定（回放时不弹需决策的 UI）
 #include "Components/TextBlock.h"
 #include "Components/Button.h"
 
@@ -28,6 +29,35 @@ void UDiplomacyMessagePopup::NativeOnInitialized()
 void UDiplomacyMessagePopup::InitMessage(const FDiplomacyMessage& InMessage)
 {
 	CurrentMessage = InMessage;
+
+	// 回放中不弹：回放按同种子重跑 AI，外交事件会重演一遍（历史里的结盟请求会被再广播一次）；
+	// 且回放画面是历史，玩家此时做决策也改不了当下。直接自我关闭。
+	if (const UWorld* W = GetWorld())
+	{
+		if (const UHexCommandPlayerSubsystem* Player = W->GetSubsystem<UHexCommandPlayerSubsystem>())
+		{
+			if (Player->IsPlaying())
+			{
+				RemoveFromParent();
+				return;
+			}
+		}
+	}
+
+	// 默认只处理"发给玩家、需决策"的结盟提议（带接受/拒绝按钮）。
+	// 其余类型直接自我关闭：蓝图若对所有外交消息都 spawn 本控件，也不必逐个改蓝图，
+	// 这里统一兜底，避免结果类消息挨个弹到屏幕中央。
+	if (bOnlyShowIncomingProposals)
+	{
+		const bool bIncomingProposalToPlayer =
+			(InMessage.Type == EDiplomacyMessageType::ProposalReceived) && (InMessage.To == EHexFaction::Player);
+		if (!bIncomingProposalToPlayer)
+		{
+			RemoveFromParent();
+			return;
+		}
+	}
+
 	ConfigureForType();
 }
 

@@ -2,7 +2,7 @@
 //
 // 设计边界（重要）：
 // - AHexEntity 是所有实体的通用基类，含"会被攻击/掉耐久"的接口（Runtime.Health、
-//   TakeDamageAmount、IsDefeated(按血量)、HandleDefeated、OnDamageTaken、OnDefeated）。
+//   TakeDamageAmount、IsDefeated(按血量)、HandleDefeated）。（原 OnDamageTaken/OnDefeated 蓝图事件已于 2026-09-18 清理）
 //   这些接口连建筑也要用——建筑没有兵力，但会被攻击、会掉耐久、会被击毁。
 // - 但"兵力(Troops)"不是所有实体都有：建筑不进驻士兵，没有 Troops 概念。
 //   所以把 Troops / MaxTroops / 基于兵力的判定(IsDead) 单独抽到一个中间基类
@@ -45,12 +45,17 @@ protected:
 
 public:
 	/** 兵力上限（守军营上限 / 部队带兵上限）。<=0 表示不限制。属配置字段，可直接设（不广播兵力变化） */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HexEntity|Combat")
+	// 阶段 2-C1：运行期只读（设计期仍可填）。蓝图直接改它 = 绕过 SetTroops 的封顶，兵力会失衡。
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HexEntity|Combat")
 	int32 MaxTroops = 0;
 
 	/** 读当前兵力（统一入口；写请走 SetTroops） */
 	UFUNCTION(BlueprintPure, Category = "HexEntity|Combat")
 	int32 GetTroops() const { return Troops; }
+
+	/** 读"战斗扣兵的小数余数"（诊断 / 状态指纹用）。它不进 Troops，但决定下一笔伤害会不会多并入 1 兵。 */
+	UFUNCTION(BlueprintPure, Category = "HexEntity|Combat")
+	float GetTroopsFraction() const { return TroopsFraction; }
 
 	/** 兵力变化广播（蓝图绑 UI 刷新 / 飘字）。士兵与城池共用，统一在 SetTroops 写入口触发 */
 	UPROPERTY(BlueprintAssignable, Category = "HexEntity|Combat")
@@ -92,16 +97,39 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "HexEntity|Combat")
 	bool SpendGarrison(int32 Amount);
 
-	// ========== 资源（城池与军队共用：每回合产出/消耗 粮草与金币）==========
-	// 库存与每回合产出都收到基类，城池与士兵统一走这里；城池额外在 ProduceResources 里累加建筑加成。
+	/**
+	 * 复用复位：资源库存必须回到"类默认"。
+	 * 为什么必须覆盖（2026-09-18 实测的真凶）：池复用不会重跑 BeginPlay，而钱粮库存**每个实例一份**；
+	 * 旧实现里 ResetForReuse 只清了任务/路点/状态/补给/血量，没清 Stockpile ⇒ 复用兵带上上一世没花完的粮。
+	 * 后果不是"多几粒粮"这么轻：那笔粮参与出兵携带与按比例分配，会让分配错位（实测两支军队各差 6 粮、
+	 * 总量守恒），一路累积到某回合触发一次断粮饥荒（亏 210 兵），成为整局分叉的首差。
+	 * 回到的是**类默认**（不是空仓）：新建 Actor 拿到的就是 CDO 的 Stockpile，这样"复用 ≡ 新建"才成立。
+	 */
+	virtual void ResetForReuse(const FHexEntityInfo& InInfo) override
+	{
+		Super::ResetForReuse(InInfo);
+		if (const AHexGarrisonEntity* CDO = GetClass() ? GetClass()->GetDefaultObject<AHexGarrisonEntity>() : nullptr)
+		{
+			Stockpile = CDO->Stockpile;
+		}
+		// 【实测漏点 · 战斗扣兵的小数余数】必须清零（新建 Actor 的 CDO 默认即 0）。
+		// `TroopsFraction` 每实例一份，此前不在任何复位清单里 —— 后果实测：两局整数兵力完全一致
+		// （指纹逐行相同），但某兵的余数一个残留 ≈0.99、一个是 0，于是一笔**完全相同**的 1.780884
+		// 伤害一个只并入 1 兵、另一个并入 2 兵（首差 T15/S4，差 ±1 兵）。
+		// 教训：凡"每实例一份、且参与取整"的量，不进复位清单 + 不进指纹，就等于隐身。
+		TroopsFraction = 0.f;
+	}
 
-	/** 资源库存：Gold=金币、Food=粮草 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HexEntity|Resource")
+	// ========== 资源（城池与军队共用：携带 + 消耗）==========
+	// 基类只管"带资源"（Stockpile 库存）与"花资源"（Get/Add/Spend/ConsumeUpkeep）。
+	// "每回合产资源"是城池（AHexCity）独有的事——军队带粮、吃粮，但不生产，
+	// 故 YieldPerTurn 与 ProduceResources 都不在这一层（见 AHexCity）。
+
+	/** 资源库存：Gold=金币、Food=粮草（城池=国库；军队=随军携带，进城按比例交回） */
+	// 阶段 2-C1：运行期只读（设计期仍可填作初始库存）。写请走 AddResource / SpendResource，
+	// 蓝图直接改它会绕过账本，凭空造/销毁钱粮。
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HexEntity|Resource")
 	TMap<EResourceType, int32> Stockpile;
-
-	/** 每回合基础产出（不依赖建筑的裸产出）。建筑加成由城池覆写 ProduceResources 累加 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HexEntity|Resource")
-	TMap<EResourceType, int32> YieldPerTurn;
 
 	/** 读库存快照（蓝图 UI 刷新用） */
 	UFUNCTION(BlueprintPure, Category = "HexEntity|Resource")
@@ -153,24 +181,7 @@ public:
 		return FMath::Clamp(DaysRemaining / MaxRef, 0.f, 1.f);
 	}
 
-	/** 每回合产资源（裸 YieldPerTurn，子类可覆写追加建筑加成） */
-	UFUNCTION(BlueprintCallable, Category = "HexEntity|Resource")
-	virtual void ProduceResources()
-	{
-		// 累加裸产出（产出按正量广播，供 UI 飘字/刷新）
-		for (const TPair<EResourceType, int32>& Pair : YieldPerTurn)
-		{
-			if (Pair.Value != 0)
-			{
-				AddResource(Pair.Key, Pair.Value);
-				OnResourceProduced(Pair.Key, Pair.Value);
-			}
-		}
-	}
-
-	/** 产出/消耗后逐个资源广播（蓝图可绑做飘字/UI 刷新）。负数 Amount 表示消耗 */
-	UFUNCTION(BlueprintImplementableEvent, Category = "HexEntity|Resource")
-	void OnResourceProduced(EResourceType Type, int32 Amount);
+	// 【2026-09-18 清理】原 OnResourceProduced 蓝图事件已删（全资产 0 命中）。
 
 	// ========== 每回合维持费（upkeep）==========
 	// 设计对标三国志14：兵粮是"养兵维持费"而非"买兵成本"。原作城市内每 10000 兵 / 旬耗 333 粮，
@@ -187,9 +198,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HexEntity|Resource")
 	float FamineStarveRate = 0.05f;
 
-	/** 断粮减员广播（蓝图绑 UI 飘"断粮！-X 兵"）。粮够扣则不触发 */
-	UFUNCTION(BlueprintImplementableEvent, Category = "HexEntity|Resource")
-	void OnStarved(int32 LostTroops);
+	// 【2026-09-18 清理】原 OnStarved 蓝图事件已删（全资产 0 命中）；断粮减员仍有 Warning 日志。
 
 	/** 兵力以非战斗方式静默减少时的视觉通知（断粮饿死兵等）。默认空实现；
 	 *  AHexSoldier 覆写以调 TroopVisual->SilentlyRemoveTroops。逻辑层在 SetTroops 前显式调用，
@@ -197,7 +206,7 @@ public:
 	virtual void OnTroopsSilentlyLost(int32 LostCount) {}
 
 	/** 每回合维持费：按兵力比例扣粮草（实际 = Troops * FoodUpkeepPerTroop / 100），并广播扣减量供 UI 刷新。
-	 *  士兵在 OnNewTurn 自动调；城池由蓝图在 OnTurnAdvanced 与 ProduceResources 并列显式调。
+	 *  士兵在 OnNewTurn 自动调；城池由 ProduceResources 内部自动调（蓝图别再单独调，否则双重扣）。
 	 *  注：粮只做"养兵维持费"，征兵/出兵的一次性成本走资金（见 HexCity::GoldPerTroop / IssueUnit 金参数）。
 	 *  断粮惩罚（对标三国志14 粮尽溃散）：粮不够全额扣时，按"缺口/应扣"比例折算饿死兵数；
 	 *  完全无粮（应扣>0 但库存=0）则按 FamineStarveRate 每回合掉兵。减员走 SetTroops 统一广播。 */
@@ -221,7 +230,6 @@ public:
 		if (Paid > 0)
 		{
 			SpendResource(EResourceType::Food, Paid);
-			OnResourceProduced(EResourceType::Food, -Paid); // 真实扣量广播（不再飘假数字）
 		}
 
 		// 缺口折算饿死兵数：缺口占应扣的比例，作用在现有兵力上
@@ -247,7 +255,6 @@ public:
 					*GetName(), CurTroops, CurTroops - Starve, Shortfall, Upkeep);
 				OnTroopsSilentlyLost(Starve);  // 显式静默移除对应小兵 mesh（解耦：不依赖通用刷新销毁）
 				SetTroops(CurTroops - Starve); // 唯一写入口：封顶/广播 OnTroopsChanged（通用刷新只增不删）
-				OnStarved(Starve);             // 断粮飘字
 			}
 		}
 	}

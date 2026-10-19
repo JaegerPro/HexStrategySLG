@@ -8,6 +8,7 @@
 #include "HexSoldier.h"        // AHexSoldier::OnDeath（死亡动画播完后由 C++ 触发蓝图 OnDeath，避免蓝图立即 Destroy 抢跑动画）
 #include "Animation/AnimMontage.h"  // 透传 UAnimationAsset（idle 循环 + 攻击/死亡一次性动画；统一走 Slot 蒙太奇，依赖 TroopAnimBlueprint）
 #include "VariantStrategyLog.h"  // LogVariantStrategy 统一日志类别
+#include "TurnSubsystem.h"   // [事件时刻] 诊断：取当前 T/S（与回放驱动器对齐）
 
 UTroopVisualComponent::UTroopVisualComponent()
 {
@@ -134,6 +135,75 @@ FTransform UTroopVisualComponent::ComputeTroopTransform(int32 Index) const
     return T;
 }
 
+namespace
+{
+    // ================= 【GPU 尖峰治理 · 2026-09-24】 =================
+    // 实测事故（2026-09-24 15:40，编辑器 PIE 回放一份 119 回合的长局）：
+    //   一帧里新建了 131 个骨骼组件（另一帧 101 个），紧接着 D3D12 报
+    //   `Device->GetResidencyManager().ExecuteCommandLists(...) failed` → `GPU crash detected`，
+    //   设备状态 **Hung**、`Adapter reset occurred` ⇒ GPU 挂起（TDR），整段录制被打断。
+    //   显存不是瓶颈（当时 Local Used 3.78GB / 预算 7.04GB），所以矛头指向"少数帧里塞进太多
+    //   资源创建与提交"。尖峰的成因：快进时 AI 一回合在多座城同时出兵，多支军队**同一帧**建兵。
+    // 两条对策（都可运行时调、都不改玩法逻辑）：
+    //   ① 每帧建兵预算：把 131/帧 摊成 8/帧（60fps 下同一批组件约 0.2 秒建完，观感无差别）；
+    //   ② 小兵轻量模式：每队上限调小 + 关阴影 + 关光追 —— 头文件里自己标着"最大单项 GPU 开销"
+    //      与"第一个该砍"的正是这两项（数千骨骼网格的阴影深度 pass + HWND 光追加速结构重建）。
+    static TAutoConsoleVariable<int32> CVarTroopMeshBudget(
+        TEXT("Hex.TroopMeshBudget"), 8,
+        TEXT("每帧最多新建多少个小兵骨骼组件（0 = 不限）。压渲染尖峰、避免 GPU 挂起(TDR)用。"),
+        ECVF_Default);
+
+    // 轻量模式开关：用**普通静态量**而不是 CVar —— 因为同一个名字还要给控制台命令用，
+    // 而 UE 不允许"同名控制台对象注册两次"（会 Fatal error 直接起不来，Development 下是硬错）。
+    // 开关值由控制台命令 Hex.TroopLight 写，这里只读。
+    int32 GTroopLightMode = 0;
+
+    /** 轻量模式下每队小兵上限。8 个仍然看得出"这是一支部队"，但组件数少一半以上。 */
+    static constexpr int32 TroopLightVisualCap = 8;
+
+    bool IsTroopLightMode()
+    {
+        return GTroopLightMode != 0;
+    }
+
+    /** 每队小兵上限：轻量模式下再夹一道（只影响**之后**补建的数量，不主动删已在场的兵）。 */
+    int32 ApplyTroopVisualCap(int32 InCap)
+    {
+        return IsTroopLightMode() ? FMath::Min(InCap, TroopLightVisualCap) : InCap;
+    }
+
+    bool ApplyTroopCastShadow(bool bIn)
+    {
+        return IsTroopLightMode() ? false : bIn;   // 见头文件：数千骨骼网格投影 = 最大单项 GPU 开销
+    }
+
+    bool ApplyTroopRayTracing(bool bIn)
+    {
+        return IsTroopLightMode() ? false : bIn;   // 见头文件：数千动态骨骼网格每帧重建加速结构，代价极大
+    }
+
+    // ---- 每帧建兵预算的计数器（**全局**：尖峰来自"同一帧里多支军队同时建兵"，额度必须跨军队共享）----
+    uint64 GTroopMeshBudgetFrame = 0;
+    int32 GTroopMeshSpawnedThisFrame = 0;
+
+    /** 领一个"本帧建兵名额"；预算用完返回 false，调用方下一帧继续。 */
+    bool TryConsumeTroopMeshBudget(int32 Budget)
+    {
+        const uint64 Frame = GFrameCounter;   // 引擎帧号：无需自己清计数器，换帧自动归零
+        if (GTroopMeshBudgetFrame != Frame)
+        {
+            GTroopMeshBudgetFrame = Frame;
+            GTroopMeshSpawnedThisFrame = 0;
+        }
+        if (Budget > 0 && GTroopMeshSpawnedThisFrame >= Budget)
+        {
+            return false;
+        }
+        ++GTroopMeshSpawnedThisFrame;
+        return true;
+    }
+}
+
 void UTroopVisualComponent::RefreshTroopMeshes(bool bForceRebuild)
 {
     // [Profiler 埋点] 让 Unreal Insights / CPU Profiler 能精确看到本函数及其子步骤的耗时。
@@ -160,9 +230,10 @@ void UTroopVisualComponent::RefreshTroopMeshes(bool bForceRebuild)
 #endif
 
     // 视觉兵数 = ceil(Troops / TroopsPerInstance)，封顶 MaxVisualTroops、下限 0
-    const int32 VisualCount = FMath::Clamp(
+    // 【轻量模式】再夹一道每队上限（只影响之后补建的数量，不主动删已在场的兵 —— 减员是显式方法的事）。
+    const int32 VisualCount = ApplyTroopVisualCap(FMath::Clamp(
         FMath::CeilToInt(static_cast<float>(Troops) / FMath::Max(1, TroopsPerInstance)),
-        0, FMath::Max(0, MaxVisualTroops));
+        0, FMath::Max(0, MaxVisualTroops)));
 
     // [诊断] 每次刷新打印真实输入，定位"默认满编"：到底是 Troops 大 / Per 小 / 还是别处填的。
     UE_LOG(LogVariantStrategy, Log,
@@ -197,8 +268,17 @@ void UTroopVisualComponent::RefreshTroopMeshes(bool bForceRebuild)
     // 兵力增加：在队尾补建新小兵组件，全部共用同一骨骼网格 + 同一 AnimBP（动画一致）
     if (VisualCount > Cur)
     {
+        const int32 MeshBudget = CVarTroopMeshBudget.GetValueOnGameThread();
         for (int32 i = Cur; i < VisualCount; ++i)
         {
+            // 【每帧建兵预算】本帧额度用完就停手，剩下的下一帧接着建（见本文件上方那段事故说明）：
+            // 不再出现"一帧建上百个骨骼组件"⇒ 不再把帧拉到超过 TDR 阈值。
+            if (!TryConsumeTroopMeshBudget(MeshBudget))
+            {
+                ScheduleMeshCatchUp();
+                break;
+            }
+
             // RF_Transient：预览/运行时池组件不序列化进关卡，避免保存时把动态兵固化进 .umap
             USkeletalMeshComponent* Comp = NewObject<USkeletalMeshComponent>(Owner, NAME_None, RF_Transient);
             if (!Comp)
@@ -207,7 +287,7 @@ void UTroopVisualComponent::RefreshTroopMeshes(bool bForceRebuild)
             }
             Comp->SetSkeletalMesh(TroopSkeletalMesh);
             // 见 bTroopVisibleInRayTracing：开 Lumen HWRT 后大回合卡，这是第一个该关的选项。
-            Comp->bVisibleInRayTracing = bTroopVisibleInRayTracing;
+            Comp->bVisibleInRayTracing = ApplyTroopRayTracing(bTroopVisibleInRayTracing);
 
             // 小兵不参与碰撞/trace：否则鼠标每次移动的命中检测都要和几百个骨骼组件的物理形状
             // 求交（骨骼碰撞按物理资产逐 capsule 求交，比静态网格贵一个量级），Input 直接爆掉（真实踩坑）。
@@ -219,8 +299,9 @@ void UTroopVisualComponent::RefreshTroopMeshes(bool bForceRebuild)
                 ? EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered
                 : EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
             Comp->bEnableUpdateRateOptimizations = bEnableTroopURO;
-            // 见 bCastTroopShadows：默认开。要压负载优先收方向光的阴影距离，别一刀切关这里。
-            Comp->SetCastShadow(bCastTroopShadows);
+            // 见 bCastTroopShadows：默认开。要压负载优先收方向光的阴影距离，别一刀切关这里；
+            // 【轻量模式】下这里会强制关掉（数千骨骼网格投影 = 最大单项 GPU 开销）。
+            Comp->SetCastShadow(ApplyTroopCastShadow(bCastTroopShadows));
 
             // 必须挂 TroopAnimBlueprint（最小 Slot ABP，零状态机）：所有切换走 Slot 蒙太奇带 BlendIn/BlendOut。
             // 未配置则动画无法显示（基础实例无 Slot 节点取不到蒙太奇权重）。需在 RegisterComponent 之前设置才生效。
@@ -278,19 +359,101 @@ void UTroopVisualComponent::RefreshTroopMeshes(bool bForceRebuild)
     }
 }
 
+void UTroopVisualComponent::ScheduleMeshCatchUp()
+{
+    // 本帧预算用尽 → 下一帧接着建。
+    // 为什么复用 RefreshTroopMeshes 而不是自己写续建循环：本函数**幂等**（只按目标数增量补充），
+    // 重入一次就是"接着建"，续建逻辑不必第二份；兵力在这期间变了也自然跟上。
+    // 只登记一个（bMeshCatchUpScheduled）：一次刷新里循环多次调用本函数也不会排出一堆同帧回调。
+    if (bMeshCatchUpScheduled || !GetWorld())
+    {
+        return;
+    }
+    bMeshCatchUpScheduled = true;
+
+    // 弱引用绑定：组件若在这一帧内被销毁/还池，回调直接失效，不会打到残余对象上。
+    GetWorld()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+    {
+        bMeshCatchUpScheduled = false;
+        if (IsValid(this))
+        {
+            RefreshTroopMeshes(false);
+        }
+    }));
+}
+
+void UTroopVisualComponent::ApplyPerfSwitches()
+{
+    // 把"阴影 / 光追"这套渲染开关按当前 Hex.TroopLight 重算一遍（不动兵力、不动上限里的已有小兵）。
+    // 只对**已存在**的小兵生效；之后补建的走 RefreshTroopMeshes 里同一组判据。
+    for (const TObjectPtr<USkeletalMeshComponent>& Comp : TroopMeshes)
+    {
+        if (!Comp)
+        {
+            continue;
+        }
+        Comp->SetCastShadow(ApplyTroopCastShadow(bCastTroopShadows));
+        Comp->bVisibleInRayTracing = ApplyTroopRayTracing(bTroopVisibleInRayTracing);
+    }
+}
+
+// LastRenderTime 是引擎每帧给"进了渲染队列且确定未被遮挡"的图元打的时间戳，本身就随镜头变化
+// （视锥 + 遮挡剔除之后才打）。
+// 刻意不用 WasRecentlyRendered：它的窗口是 max(容差, 上一帧时长)，帧率越低窗口越宽——
+// 卡到 0.5s/帧时会把半秒前还在屏幕里的也算成"屏内"，数字直接失真。改用固定窗口，与帧率无关。
+static bool IsTroopMeshOnScreen(const USkeletalMeshComponent* Comp, float NowSeconds)
+{
+    return Comp && Comp->IsVisible() && (NowSeconds - Comp->GetLastRenderTime()) <= 0.05f;
+}
+
 int32 UTroopVisualComponent::GetOnScreenTroopMeshCount() const
 {
+    const UWorld* World = GetWorld();
+    if (!World)
+    {
+        return 0;
+    }
+    const float Now = World->GetTimeSeconds();
     int32 OnScreen = 0;
     for (const TObjectPtr<USkeletalMeshComponent>& C : TroopMeshes)
     {
-        // WasRecentlyRendered 由引擎按"本帧是否真进过渲染队列"维护（含视锥/遮挡剔除），
-        // 比自己算视锥准。容差 0.1s 兼容低帧率（10fps 时上一帧仍在窗口内）。
-        if (C && C->IsVisible() && C->WasRecentlyRendered(0.1f))
+        if (IsTroopMeshOnScreen(C, Now))
         {
             ++OnScreen;
         }
     }
     return OnScreen;
+}
+
+int32 UTroopVisualComponent::GatherOnScreenTroopLODCounts(TArray<int32>& OutPerLODCount) const
+{
+    const UWorld* World = GetWorld();
+    if (!World)
+    {
+        return 0;
+    }
+    const float Now = World->GetTimeSeconds();
+    int32 NumLODs = 0;
+    for (const TObjectPtr<USkeletalMeshComponent>& C : TroopMeshes)
+    {
+        if (!C)
+        {
+            continue;
+        }
+        // GetNumLODs 来自网格资产：<=1 说明根本没配 LOD，后面再调切换距离也是白搭。
+        NumLODs = FMath::Max(NumLODs, C->GetNumLODs());
+        if (!IsTroopMeshOnScreen(C, Now))
+        {
+            continue;
+        }
+        const int32 LOD = C->GetPredictedLODLevel();
+        if (!OutPerLODCount.IsValidIndex(LOD))
+        {
+            OutPerLODCount.SetNum(LOD + 1);
+        }
+        ++OutPerLODCount[LOD];
+    }
+    return NumLODs;
 }
 
 void UTroopVisualComponent::ApplyTroopVisual(USkeletalMeshComponent* Comp, int32 Index)
@@ -470,13 +633,23 @@ void UTroopVisualComponent::PlayDeathOnAllMeshes()
     // 移出管理数组：由各 mesh 自己的定时器销毁，避免后续 RefreshTroopMeshes 再次管理或误销毁正在播动画的 mesh。
     TroopMeshes.Empty();
 
-    // 死亡动画播完后，由 OnDeathAnimFinished 触发所属士兵的 OnDeath（蓝图里的销毁/掉落等）并整队摧毁。
-    // 这样蓝图 OnDeath 里的 Destroy 会自然延后到动画播完，不再抢跑（无需改蓝图逻辑）。
+    // 死亡动画播完后，由 OnDeathAnimFinished 做收尾：隐藏尸体 + 整队还池。
+    // （原"触发蓝图 OnDeath 以便蓝图延后 Destroy"已于 2026-09-18 删除 —— 该事件 0 命中，无人接。）
     if (UWorld* W = GetWorld())
     {
         const float Len = TroopDeathMontage ? (TroopDeathMontage->GetPlayLength() + 0.1f) : 0.15f;
-        FTimerHandle Handle;
-        W->GetTimerManager().SetTimer(Handle, this, &UTroopVisualComponent::OnDeathAnimFinished, Len, false);
+        // 记下句柄与代数：尸体在演出结束前被对象池复用时，CancelPendingDeath 会把它作废
+        // （清句柄 + 代数自增，双保险），避免旧尸体的收尾打到刚复用的新兵身上。
+        const int32 Gen = ++DeathGeneration;
+        W->GetTimerManager().SetTimer(DeathFinishTimerHandle,
+            FTimerDelegate::CreateWeakLambda(this, [this, Gen]()
+            {
+                if (Gen != DeathGeneration)
+                {
+                    return;   // 已被复用 / 已取消：本次收尾作废
+                }
+                OnDeathAnimFinished();
+            }), Len, false);
     }
 }
 
@@ -502,6 +675,10 @@ void UTroopVisualComponent::KillMeshWithDeathAnim(USkeletalMeshComponent* Comp)
     //     队伍一路拖着跑，而不是倒在原地中弹处；
     //   - 全灭(PlayDeath)：虽停了自身移动，但死亡动画窗口内若 actor 被任何系统挪动，尸体也会跟跑。
     // detach 后 mesh 仍为 actor 所有组件，actor 销毁/销毁定时器到期时照常清理，不会泄漏。
+    //
+    // 【2026-09-20 决策记录 · 别再"优化"这里】试过把 mesh 交给一个一次性尸体 Actor（换宿主）来彻底脱钩，
+    // 效果是能删掉 bCorpsePerforming 那个演出账，**但代价更大**：每次阵亡新增 1 个 Actor 的分配、
+    // 回放快进时尸体会批量生成。已整轮回退。要动它必须先看这条：一个 bool 换来的是零分配。
     Comp->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
 
     // 死亡：Slot 蒙太奇（带 BlendIn 淡入，占位整个身体）。由定时器延时销毁组件。
@@ -553,6 +730,7 @@ void UTroopVisualComponent::FreezeMeshPose(USkeletalMeshComponent* Comp)
     }
 }
 
+
 // [诊断] 全场小兵骨骼组件统计：Total=所有军队的小兵总数，OnScreen=其中本帧真在屏幕内被渲染的。
 // 两者差值即"屏外白开销"——屏外小兵照样吃内存与动画注册，可降 MaxVisualTroops 或加屏幕外剔除消掉。
 struct FTroopScreenStats
@@ -561,14 +739,17 @@ struct FTroopScreenStats
     int32 OnScreen = 0;
     int32 ArmyCount = 0;
     int32 MaxPerArmy = 0;
+    int32 NumLODs = 0;          // 网格的 LOD 总级数；<=1 即没有可用 LOD
+    TArray<int32> PerLODCount;  // 屏内小兵按 LOD 级别的分布（下标=LOD 级别）
 };
 
 static FTroopScreenStats GatherTroopScreenStats()
 {
     FTroopScreenStats S;
+    TArray<int32> PerLOD;
     for (TObjectIterator<UTroopVisualComponent> It; It; ++It)
     {
-        const UTroopVisualComponent* VC = *It;
+        UTroopVisualComponent* VC = *It;
         if (!VC || VC->IsTemplate() || !VC->GetWorld())
         {
             continue;
@@ -583,14 +764,86 @@ static FTroopScreenStats GatherTroopScreenStats()
         S.OnScreen += VC->GetOnScreenTroopMeshCount();
         S.MaxPerArmy = FMath::Max(S.MaxPerArmy, N);
         ++S.ArmyCount;
+
+        PerLOD.Reset();
+        S.NumLODs = FMath::Max(S.NumLODs, VC->GatherOnScreenTroopLODCounts(PerLOD));
+        for (int32 i = 0; i < PerLOD.Num(); ++i)
+        {
+            if (!S.PerLODCount.IsValidIndex(i))
+            {
+                S.PerLODCount.SetNum(i + 1);
+            }
+            S.PerLODCount[i] += PerLOD[i];
+        }
     }
     return S;
 }
 
+// LOD 是否真的在起作用：有 LOD 层级、且屏内至少有一个小兵降到了 LOD1+。
+static bool IsTroopLODEffective(const FTroopScreenStats& S)
+{
+    if (S.NumLODs <= 1)
+    {
+        return false;
+    }
+    for (int32 i = 1; i < S.PerLODCount.Num(); ++i)
+    {
+        if (S.PerLODCount[i] > 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 直接说人话结论，别让用户自己从数字里推。
+static FString FormatTroopLODVerdict(const FTroopScreenStats& S)
+{
+    if (S.NumLODs <= 1)
+    {
+        return TEXT("【结论】LOD 无效：小兵网格只有 LOD0，没有低模可用。"
+            "SkeletalMeshLODSettings 只填削减规则，不会凭空造出 LOD 层级——得先到骨骼网格资产上生成 LOD。");
+    }
+
+    int32 HighLOD = 0;
+    for (int32 i = 1; i < S.PerLODCount.Num(); ++i)
+    {
+        HighLOD += S.PerLODCount[i];
+    }
+
+    if (HighLOD == 0)
+    {
+        return FString::Printf(TEXT("【结论】LOD 无效：网格有 %d 级，但屏内小兵全停在 LOD0。"
+            "层级是有的，是切换距离(Screen Size)设得太小没触发——把 LODSettings 里各层的 Screen Size 调大。"),
+            S.NumLODs);
+    }
+
+    return FString::Printf(TEXT("【结论】LOD 生效：屏内 %d 个小兵里有 %d 个已降到 LOD1+。"),
+        S.OnScreen, HighLOD);
+}
+
 static FString FormatTroopScreenStats(const FTroopScreenStats& S)
 {
-    return FString::Printf(TEXT("[小兵Mesh] 全场=%d  屏内=%d  屏外=%d  (军队=%d, 单队最多=%d)"),
+    FString Text = FString::Printf(TEXT("[小兵Mesh] 全场=%d  屏内=%d  屏外=%d  (军队=%d, 单队最多=%d)\n"),
         S.Total, S.OnScreen, S.Total - S.OnScreen, S.ArmyCount, S.MaxPerArmy);
+
+    if (S.NumLODs <= 1)
+    {
+        Text += TEXT("[小兵LOD] 无可用 LOD（网格只有 LOD0）\n");
+    }
+    else
+    {
+        Text += FString::Printf(TEXT("[小兵LOD] 级数=%d  屏内分布["), S.NumLODs);
+        for (int32 i = 0; i < S.NumLODs; ++i)
+        {
+            Text += FString::Printf(TEXT("%s%d:%d"), i ? TEXT(" ") : TEXT(""), i,
+                S.PerLODCount.IsValidIndex(i) ? S.PerLODCount[i] : 0);
+        }
+        Text += TEXT("]\n");
+    }
+
+    Text += FormatTroopLODVerdict(S);
+    return Text;
 }
 
 // [诊断] 控制台命令 DumpTroopStats：Output Log 打印全场/屏内小兵数（绕过 stat 叠层）。
@@ -602,14 +855,56 @@ static FAutoConsoleCommand CmdDumpTroopStats(
         UE_LOG(LogVariantStrategy, Log, TEXT("%s"), *FormatTroopScreenStats(GatherTroopScreenStats()));
     }));
 
-// [诊断] 控制台命令 TroopScreenDebug：开关"屏幕常驻显示"小兵统计（再输一次关闭）。
-// 每 0.5s 刷新，固定 Key 覆盖上一条，不刷屏。
+// 控制台命令：Hex.TroopLight <0|1> —— 小兵轻量模式（每队最多 8 个 + 关阴影 + 关光追）。
+// 为什么给控制台：录制/长局要的是"不改蓝图、当场生效"，而关阴影/光追这两项正是头文件里
+//   标为"最大单项 GPU 开销 / 第一个该砍"的东西；建兵预算同理（Hex.TroopMeshBudget <N>）。
+static FAutoConsoleCommandWithWorldAndArgs GHexTroopLightCmd(
+    TEXT("Hex.TroopLight"),
+    TEXT("小兵轻量模式：1=开（每队最多 8 个、关阴影、关光追），0=关。立即作用于已存在的军队；新建军队自动生效。"),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+        [](const TArray<FString>& Args, UWorld* World)
+        {
+            const int32 On = Args.IsValidIndex(0) ? (FCString::Atoi(*Args[0]) != 0) : 1;
+            GTroopLightMode = On;
+
+            // 立即作用于已存在的军队（只改渲染开关，不动兵力；每队上限只影响之后补建的数量）。
+            int32 Touched = 0;
+            for (TObjectIterator<UTroopVisualComponent> It; It; ++It)
+            {
+                UTroopVisualComponent* Comp = *It;
+                if (!Comp || (World && Comp->GetWorld() != World))
+                {
+                    continue;
+                }
+                Comp->ApplyPerfSwitches();
+                ++Touched;
+            }
+
+            UE_LOG(LogVariantStrategy, Log,
+                TEXT("[TroopLight] 小兵轻量模式 = %s（已作用于 %d 支军队；建兵预算=%s）"),
+                On != 0 ? TEXT("开") : TEXT("关"), Touched,
+                *IConsoleManager::Get().FindConsoleVariable(TEXT("Hex.TroopMeshBudget"))->GetString());
+        }));
+
+// [诊断] 控制台命令 TroopScreenDebug：开关"屏幕常驻显示"小兵统计与 LOD 结论（每 0.5s 刷新，不打 log）。
 static bool bTroopScreenDebug = false;
 static bool bTroopScreenDebugTickerAdded = false;
 
+static void UpdateTroopScreenDebug()
+{
+    if (!GEngine)
+    {
+        return;
+    }
+
+    const FTroopScreenStats S = GatherTroopScreenStats();
+    GEngine->AddOnScreenDebugMessage(12345, 1.0f,
+        IsTroopLODEffective(S) ? FColor::Green : FColor::Yellow, FormatTroopScreenStats(S));
+}
+
 static FAutoConsoleCommand CmdTroopScreenDebug(
     TEXT("TroopScreenDebug"),
-    TEXT("开关：屏幕常驻显示小兵骨骼组件统计（全场/屏内/屏外）。"),
+    TEXT("开关：屏幕常驻显示小兵统计与 LOD 结论（不打 log）。"),
     FConsoleCommandDelegate::CreateLambda([]()
     {
         bTroopScreenDebug = !bTroopScreenDebug;
@@ -619,27 +914,34 @@ static FAutoConsoleCommand CmdTroopScreenDebug(
             bTroopScreenDebugTickerAdded = true;
             FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float)
             {
-                if (bTroopScreenDebug && GEngine)
+                if (bTroopScreenDebug)
                 {
-                    GEngine->AddOnScreenDebugMessage(12345, 1.0f, FColor::Green,
-                        FormatTroopScreenStats(GatherTroopScreenStats()));
+                    UpdateTroopScreenDebug();
                 }
                 return true; // 常驻 ticker，关闭时靠 bTroopScreenDebug 空转
             }), 0.5f);
         }
 
-        UE_LOG(LogVariantStrategy, Log, TEXT("[TroopScreenDebug] %s；%s"),
-            bTroopScreenDebug ? TEXT("开") : TEXT("关"), *FormatTroopScreenStats(GatherTroopScreenStats()));
+        UpdateTroopScreenDebug();
     }));
 
 void UTroopVisualComponent::OnDeathAnimFinished()
 {
-    // 死亡动画已播完：触发蓝图 OnDeath（用户在里面做销毁/掉落/音效等），此时 Destroy 不会再抢跑动画。
-    if (AHexSoldier* Soldier = Cast<AHexSoldier>(GetOwner()))
+    // [事件时刻] 这条是"延后路径"：只有播了死亡动画才走这里（时刻由动画时长决定）。
+    if (const AHexSoldier* S = Cast<AHexSoldier>(GetOwner()))
     {
-        Soldier->OnDeath();
+        if (const UWorld* W = GetWorld())
+        {
+            if (const UTurnSubsystem* EvTS = W->GetSubsystem<UTurnSubsystem>())
+            {
+                UE_LOG(LogVariantStrategy, Log, TEXT("[事件时刻] T%d/S%d 死亡动画播完 %s（延后路径）"),
+                    EvTS->GetTurnCount(), EvTS->GetSubTurnIndex(), *S->GetName());
+            }
+        }
     }
+
     // 整队交还对象池（复用而非销毁）：停用入池，下次 SpawnEntity 同类型优先复用，削大回合分配尖峰。
+    // 注意：现在 HandleDefeated 已经**当帧还池**，这一步通常是幂等空操作；留着兜"蓝图直接调"的老路径。
     if (AHexSoldier* Soldier = Cast<AHexSoldier>(GetOwner()))
     {
         Soldier->ReleaseToPool();
@@ -647,6 +949,26 @@ void UTroopVisualComponent::OnDeathAnimFinished()
     else if (AActor* Owner = GetOwner())
     {
         Owner->Destroy();
+    }
+
+    // 演出结束：走士兵自己的统一收尾（清"尸体还在演"标记 + 隐藏），恢复"池中兵应当是隐藏的"这条不变量。
+    // 若这具尸体中途被复用，CancelPendingDeath 已把代数翻掉，本回调根本走不到这里。
+    if (AHexSoldier* Soldier = Cast<AHexSoldier>(GetOwner()))
+    {
+        Soldier->FinishPresentationAndHide();
+    }
+}
+
+void UTroopVisualComponent::CancelPendingDeath()
+{
+    ++DeathGeneration;   // 代数自增：任何已排队的收尾回调立即作废
+    if (UWorld* W = GetWorld())
+    {
+        W->GetTimerManager().ClearTimer(DeathFinishTimerHandle);
+    }
+    if (AHexSoldier* Soldier = Cast<AHexSoldier>(GetOwner()))
+    {
+        Soldier->bCorpsePerforming = false;
     }
 }
 

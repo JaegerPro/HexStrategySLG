@@ -14,6 +14,12 @@ class UDiplomacyMessagePopup : public UUserWidget
 	GENERATED_BODY()
 
 public:
+	/** 只弹"发给玩家、需玩家决策"的结盟提议；其余外交消息（我方发出 / 被接受 / 未达成 / 关系变化）
+	 *  调 InitMessage 后会自动关闭不显示 —— 那些是情报，交给消息中心播报，
+	 *  逐个弹到屏幕中央只会打断操作。蓝图若不想过滤，把本项关掉即可。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|UI")
+	bool bOnlyShowIncomingProposals = true;
+
 	// 外部（关系面板）收到消息后：spawn 本控件 → AddToViewport → 调此函数喂入消息。
 	UFUNCTION(BlueprintCallable, Category = "Diplomacy|UI")
 	void InitMessage(const FDiplomacyMessage& InMessage);

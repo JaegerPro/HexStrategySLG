@@ -15,10 +15,41 @@
 #include "HexEntity.h"
 #include "HexGarrisonEntity.h" // AHexGarrisonEntity（城池继承自它，含 Troops/守军字段）
 #include "HexSoldier.h"   // AHexSoldier* 返回类型（出兵）
-#include "BuildingSubsystem.h" // FBuildableInfo（BuildBuilding 按引用取建造成本/产出）
+#include "BuildingSubsystem.h" // 建造下单（AHexCity::BuildBuilding 转交 UBuildingSubsystem::ExecuteBuild）
 #include "HexCity.generated.h"
 
 class AHexBuilding;
+
+/**
+ * 人口规则（一组）：土地承载力、口粮、增长门槛。打包成结构体，Details 面板折叠成一组。
+ * 注：人口"有多少"不在这里 —— 它是资源，存在 Stockpile 里（见 EResourceType::Population）；
+ *     产出也不在这里 —— 由建筑岗位决定（见 AHexBuilding 的 WorkSlots / FoodPerWorker / GoldPerWorker）。
+ */
+USTRUCT(BlueprintType)
+struct FCityPopulationRule
+{
+	GENERATED_BODY()
+
+	// 每格区域能住多少人 —— **人口上限由土地定**（上限 = 区域格数 × 此值，见 GetPopulationCap）。
+	// 为什么按"区域格数"而不是"当前归属格数"：归属会随行军/占领翻色天天变，人口上限跟着抖就没法玩；
+	// 区域是划地时定的，稳定。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Population", meta = (ClampMin = "0"))
+	int32 PopPerTile = 1000;
+
+	// 【派生镜像 · 只读】人口上限的缓存：每回合由土地承载力刷新（= GetPopulationCap()），供 UI/其它模块读。
+	// 真身只有一个：区域格数 × PopPerTile。这里存一份是为了让"直接读字段"的既有消费方（UI 面板）拿到同一个数。
+	// 想改上限请改 PopPerTile（或扩地盘），改这里无效。
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Population", meta = (ClampMin = "0"))
+	int32 MaxPopulation = 1000;
+
+	// 每名人口每回合吃粮（所有人，不管上不上工）
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Population", meta = (ClampMin = "0"))
+	int32 FoodPerPop = 1;
+
+	// 增长 1 人口所需的净粮累积量
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Population", meta = (ClampMin = "1"))
+	int32 FoodToGrowPerPop = 500;
+};
 
 UCLASS(Blueprintable)
 class AHexCity : public AHexGarrisonEntity
@@ -47,11 +78,105 @@ public:
 	bool CanBeCaptured() const { return Troops <= 0 || Runtime.Health <= 0; }
 
 	/**
-	 * 破城占领后向周围扩散染色的半径（格）。默认 2：城周围 2 格地块归属同步易主。
-	 * 0 = 只染城本格；大城可填更大值。多势力并存时这是"领土随破城扩张"的直观表现。
+	 * 【2026-09-22 语义变更】区域之外的**额外**涂色半径（格），默认 0 = 只涂本城区域。
+	 * 以前它就是"涂色半径"（默认 2）—— 区域之前没有"城的地盘"这层概念；现在地盘 = 本城区域
+	 * （建城/易主时整个区域一起换色），这个字段降级成"想在区域外再多染一圈"的例外旋钮。
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Siege")
-	int32 CaptureSpreadRadius = 2;
+	int32 CaptureSpreadRadius = 0;
+
+	/**
+	 * 破城易主后，城防恢复到上限的**比例**。**默认 1.0 = 原行为"接手即满墙"**。
+	 *
+	 * 调低（如 0.5）= 残墙接手，赢家能乘势再推一座 —— 但那属于**放宽玩法难度**，不是让 AI 变强。
+	 * （2026-09-24 试过：放宽三处规则 + 让命令书随城数涨，确实能从"打不死"变成 T214 天下已定；
+	 *   但那是改玩法，不是 AI 的功劳 ⇒ 默认全部退回原行为，规则类改动只作为**可选的难度旋钮**留着。）
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Siege", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float CaptureHealthRestoreFraction = 1.0f;
+
+	/**
+	 * 破城时，攻城兵**并入守军的比例**。**默认 1.0 = 原行为"整支并入 + 部队销毁"**。
+	 * 调低（如 0.3）= 主力留在野战继续推进（同样是难度旋钮，不是 AI 能力）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Siege", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float CaptureGarrisonKeepFraction = 1.0f;
+
+	/**
+	 * 围城封锁总开关。**默认关 = 原行为**（被围不影响补兵与产出）。
+	 *
+	 * 打开后：被围的城**补兵停摆 + 粮产减半**（见 ProcessPendingConscript / ProduceResources）。
+	 * 这是"让围城有意义"的玩法旋钮：守军每回合能补 ConscriptPerTurn(500)，而单支军队攻城每回合只削 ~18%
+	 * （2000 守军 ≈ 360）⇒ 不封锁就是"补得比削得快"。**但请记住：这是放宽难度，不是 AI 变强** ——
+	 * 聪明的 AI 应该靠**集火/打弱城/断补**来破局，而不是靠这条规则帮忙。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Siege")
+	bool bEnableSiegeBlockade = false;
+
+	/** 遭围判定半径（格）：城心这么远内有**与我交战**的敌军即视为被围。仅在 bEnableSiegeBlockade 打开时生效。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Siege", meta = (ClampMin = "1", ClampMax = "8"))
+	int32 BesiegeRadius = 1;
+
+	/** 是否被围（唯一判据：城心 BesiegeRadius 内有交战敌军；结盟/中立不算，与自动索敌同一口径）。 */
+	UFUNCTION(BlueprintPure, Category = "City|Siege")
+	bool IsBesieged() const;
+
+	/** 上一大回合是否被围（只用于"状态变化时才打日志"，不参与任何判定）。 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "City|Siege")
+	bool bWasBesiegedLastTurn = false;
+
+	/**
+	 * 区域半径（格）：建城时把周围这么远的格划成本城的区域（先到先得，跳过别人的区域与水面）。
+	 * 与 CaptureSpreadRadius 是两件事：那个是"领土涂色"（随易主变），这个是"区域划分"（划完就固定）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Region")
+	int32 RegionRadius = 3;
+
+	/** 本城所属区域 id（0 = 还没划；建城时申请一个）。区域不随城易主/被毁而变（见 FHexTile::RegionId 的 ★契约）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "City|Region")
+	int32 RegionId = 0;
+
+	// ========== 人口与产出（钱粮基于建筑与人口）==========
+	// 模型（对齐文明6）：建筑提供【岗位 + 每岗位产出】，人口【上工】才产出；
+	//   粮 = Σ 建筑(在岗 × FoodPerWorker) + 城心保底(YieldPerTurn 的粮)；金同理。
+	//   净粮 = 粮 − 人口×每人吃粮 − 军队维持费 → 累积涨人 / 无粮饿死。
+	//   分配见 AssignWorkersToBuildings()（默认"农田优先"）；产出数值在配置表里按建筑类给（Config/GameConfig.ini）。
+
+	/** 人口规则（一组，调平衡改这里） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Population")
+	FCityPopulationRule Pop;
+
+	/** 净粮累积器（运行期状态）：每回合净粮累加于此，够 Pop.FoodToGrowPerPop 则人口+1 并扣减；缺粮可为负 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "City|Population")
+	int32 FoodGrowthProgress = 0;
+
+	/** 读当前人口（人口是资源，存 Stockpile 里 —— 与金/粮同一套读写接口） */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetPopulation() const { return GetResource(EResourceType::Population); }
+
+	/** 本城区域内的农田建筑数（信息展示用；产出已归建筑岗位，不再由它算） */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetFarmlandCount() const;
+
+	/** 本回合净粮（可为负）：建筑在岗产粮 + 城心保底 − 人口吃粮 − 军队维持费。纯预览 */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetFoodPerTurn() const;
+
+	/** 本回合金产出：建筑在岗产金 + 城心保底。纯预览 */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetGoldPerTurn() const;
+
+	/** 人口上限（= 土地承载力）：本城区域格数 × Pop.PopPerTile。人口超过岗位数即为"无业游民"（只吃粮、不产出） */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetPopulationCap() const;
+
+	/** 本城区域的格数（划地时定，不随归属翻色变；没划区按 1 格兜底 —— 圈地失败 ≠ 人口归零） */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetRegionTileCount() const;
+
+	/** 距下次人口增长还有几回合：净粮≤0 返回 -1（永远长不了）；已封顶返回 0；否则按当前净粮估算 */
+	UFUNCTION(BlueprintPure, Category = "City|Population")
+	int32 GetTurnsToGrow() const;
 
 	/** 破防标记：城防耐久(Health)已归零、但守军(Troops)仍在（仅用于蓝图表现区分，不再阻挡易主判定） */
 	UPROPERTY(BlueprintReadOnly, Category = "City|Siege")
@@ -69,29 +194,46 @@ public:
 	UFUNCTION(BlueprintImplementableEvent, Category = "City|Siege")
 	void OnCityCaptured(AHexSoldier* CapturingUnit);
 
-	/** 把城周围 CaptureSpreadRadius 格的"势力圈底层归属"(SphereFaction) 染成本城阵营；建城/init 与破城易主共用。
-	 *  只改底层归属，不占格（SetTileContent 才占格）；真正显示/补给用的有效领地由 MapSubsystem
-	 *  RecomputeTerritory 按连通性推导：兵/建筑踩着取占用者阵营，否则取本势力圈或行军占领线。 */
+	/** 把城周围 CaptureSpreadRadius 格涂成本城阵营（直接写 OwnerFaction）；建城/init 与破城易主共用。
+	 *  只涂色，不占格（SetTileContent 才占格）。涂色即归属的唯一来源，补给是否连通由
+	 *  MapSubsystem::IsUnitSupplied 只读 BFS 判定，不再有全图连通性重算。 */
 	void SpreadTerritory();
+
+	/** 建城时划一块区域给自己（区域半径 RegionRadius，先到先得）。与涂色无关：区域是"以后做占领"的单元。 */
+	void ClaimRegion();
 
 	/** 覆写基类：城登记完成（坐标已就位）后，把周围半径染成自己阵营（与破城易主共用 SpreadTerritory）。 */
 	virtual void OnGridRegistered() override;
 
-	// ========== 资源（继承基类 HexGarrisonEntity 的 Stockpile / YieldPerTurn / GetResource 等）==========
-	// 城池不再自己持有资源字段，统一走基类；此处只覆写 ProduceResources 追加建筑加成。
+	// ========== 资源（库存继承基类 Stockpile / GetResource 等；"每回合产出"是城自己的事）==========
+	// 军队带资源、消耗资源但不生产，故 YieldPerTurn 与 ProduceResources 都落在城，不占基类。
 
-	/** 产出：先调基类累加裸 YieldPerTurn（基类自身已广播），再累加建筑加成（覆写基类；UFUNCTION 沿用基类声明） */
-	virtual void ProduceResources() override;
+	/** 城心保底裸产出（不依赖建筑/人口，如金 200）：保证新城能起步，不至于因没建筑就停摆 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Economy")
+	TMap<EResourceType, int32> YieldPerTurn;
 
-	// ========== 建筑（产出单元：资源真相仍在城，建筑只贡献 YieldBonus）==========
+	/** 每回合结算总入口（蓝图在 TurnSubsystem::OnTurnAdvanced 里遍历城调它）：
+	 *  产粮（土地与人口）→ 累加裸 YieldPerTurn → 累加已完工建筑加成（跳过农田的粮）→
+	 *  守军吃粮（ConsumeUpkeep）→ 人口吃粮/增长或饿死。 */
+	UFUNCTION(BlueprintCallable, Category = "City|Economy")
+	void ProduceResources();
+
+	// ========== 建筑（产出与岗位的载体：数值在配置表，产出记在本城的账本上）==========
 
 	/** 本城名下已发起建造的建筑列表（含在建与已完工）。产出汇总 / 拆除都以此为准 */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "City|Building")
 	TArray<AHexBuilding*> OwnedBuildings;
 
 	/** 建筑反向注册入口（AHexBuilding::SetupBuilding 调）：加入 OwnedBuildings（去重） */
-	UFUNCTION(BlueprintCallable, Category = "City|Building")
+	// 只有 C++ 调用（HexBuilding::SetupBuilding），蓝图 0 命中 → 不暴露给蓝图。
+	UFUNCTION()
 	void RegisterBuilding(AHexBuilding* Building);
+
+	/** 只把建筑从本城名下**摘出**（不销毁、不改它的阵营）—— 与 RemoveBuilding（拆除=销毁）区分开。
+	 * 用途（2026-09-24 地块一致性）：设施随**地块**易主时，原归属城必须立刻把它移出名单，
+	 *  否则它会继续占本城的人口岗位、产出记在旧城头上。调用方：UHexMapSubsystem::TakeOverStructuresInTiles。 */
+	UFUNCTION()
+	void UnregisterBuilding(AHexBuilding* Building);
 
 	/**
 	 * 下单建造（本回合调用，玩家点"建造"指令时调）：立即扣建造成本，并在地图落子一个"在建建筑"。
@@ -120,10 +262,6 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "City|Building")
 	void RemoveBuilding(AHexBuilding* Building);
 
-	/** 本城当前可贡献的"建筑总产出加成"（已完工建筑 YieldBonus 之和）。UI/调试用 */
-	UFUNCTION(BlueprintPure, Category = "City|Building")
-	TMap<EResourceType, int32> GetBuildingBonusYield() const;
-
 	// ========== 守军（GarrisonTroops = 城防兵力池）==========
 	// 守军兵力(Troops)与上限(MaxTroops)都继承自中间基类 AHexGarrisonEntity：
 	// 与士兵共用同一套"兵力"语义（建筑不含），City 不再另立第二套上限字段，
@@ -149,6 +287,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Garrison")
 	int32 GoldPerTroop = 1;
 
+	/** 每 1 人口能出的兵（**兵源来自人口**）：征兵 Amount 兵要抽 ceil(Amount / 此值) 人口。
+	 *  默认 20 ⇒ 人口 100 的城最多凑 2000 兵（≈ 守军上限）——"人口 = 战争潜力"。
+	 *  抽丁抽到只剩 1 人为止（抽空 = 城死，故留 1）。想让人口更金贵就调小。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Garrison")
+	int32 TroopsPerCitizen = 20;
+
 	/** 每回合最多下单征兵量（三国志14"兵舍每月限额"的简化）。<=0 表示不限制 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Garrison")
 	int32 ConscriptPerTurn = 500;
@@ -173,7 +317,7 @@ public:
 
 	/**
 	 * 处理待到账征兵（下回合推进时由蓝图调，与 ProduceResources 同级）：
-	 * 把 PendingConscript 里能落进守军池的部分（受 MaxTroops 封顶）加进守军，触发 OnGarrisonTrained。
+	 * 把 PendingConscript 里能落进守军池的部分（受 MaxTroops 封顶）加进守军。
 	 * 调用时机：蓝图在 TurnSubsystem::OnTurnAdvanced 里遍历城市，先 ProduceResources() 再 ProcessPendingConscript()。
 	 * @return 本回合实际补入守军的兵数（0 表示无待处理或池满）
 	 */
@@ -192,17 +336,18 @@ public:
 	UFUNCTION(BlueprintPure, Category = "City|Garrison")
 	int32 GetMaxConscript() const;
 
-	/** 征兵后广播（蓝图可绑做飘字/UI 刷新） */
-	UFUNCTION(BlueprintImplementableEvent, Category = "City|Garrison")
-	void OnGarrisonTrained(int32 Amount);
+	// 【2026-09-18 清理】原 OnGarrisonTrained 蓝图事件已删（全资产 0 命中）；
+	// 征兵结果由 ProcessPendingConscript() 的返回值 + 日志给出，UI 需要时由调用方自己取。
 
 	// ========== 出兵（原子积木：spawn 普通兵 = 从守军划拨 + 扣城池钱粮，行军交给军队自身引擎）==========
 	// 征兵（补守军池）见上方 Conscript（花粮食），与"出兵 spawn 新兵"是两件事，已拆分清楚。
-	// 出兵：项目只有一种兵（AHexSoldier 默认子类），不再设兵种白名单；出兵消耗由调用方显式传入的粮/金支付。
+	// 出兵：兵种可"按次指定"（见 IssueUnit 的 SoldierClass 参数）；不指定时退用下面的本城默认。
+	// 出兵消耗由调用方显式传入的粮/金支付。
 
 	/**
-	 * 出兵默认兵种（本城 spawn 的兵实体类型，蓝图填 BP_HexSoldier 或其派生类；留空则退用 AHexSoldier）。
-	 * 取代旧的 RecruitableSoldierClasses 白名单（实际只用一种兵）。
+	 * 本城**兜底**兵种：只有当 [SoldierTypes] 表里没配这个兵种时才用它（再留空则退用 AHexSoldier）。
+	 * ⚠ 正常路径是"表 + IssueUnit 的 Type 参数"；这个字段只是"表没配"时的安全网，
+	 *   不是"这座城出什么兵"的答案（那是 Type 参数的事）。
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City|Recruit")
 	TSubclassOf<AHexSoldier> DefaultSoldierClass;
@@ -216,9 +361,21 @@ public:
 	 * @param Amount       出兵兵力（从守军池划拨）
 	 * @param FoodToSpend  本次出兵要扣的粮草（库存不足则失败；>0 才算消耗）
 	 * @param GoldToSpend  本次出兵要扣的金币（库存不足则失败；可传 0 表示不花金）
+	 * @param Type         这一支出兵的**兵种**（默认近战）。具体是哪个蓝图类由表查出来 ——
+	 *                     Config/GameConfig.ini 的 [SoldierTypes] 段，见 AHexSoldier::ClassOfType。
+	 *                     【2026-10-15 加】原先兵种只是"城的属性"（DefaultSoldierClass），
+	 *                     同一座城永远出同一种兵，"这次该派远程还是近战"在调用方无法表达。
+	 *                     加的是**带默认值的尾参**，所以旧调用点一个都不用改。
 	 */
+	/** 本城可出兵的兵种列表（转发 AHexSoldier::GetRecruitableTypes）。
+	 *  出兵 UI 遍历它生成兵种按钮 —— 加兵种只改枚举 + ini 各一行，界面自动多一个按钮，不用动蓝图。
+	 *  放在城上是为了蓝图顺手：UI 本来就持有城引用，不必再去搜静态节点。 */
+	UFUNCTION(BlueprintPure, Category = "City|Recruit")
+	TArray<EHexSoldierType> GetRecruitableSoldierTypes() const;
+
 	UFUNCTION(BlueprintCallable, Category = "City|Recruit")
-	AHexSoldier* IssueUnit(int32 Amount, int32 FoodToSpend = 0, int32 GoldToSpend = 0);
+	AHexSoldier* IssueUnit(int32 Amount, int32 FoodToSpend = 0, int32 GoldToSpend = 0,
+	                       EHexSoldierType Type = EHexSoldierType::Melee);
 
 	/**
 	 * 撤回预备队：销毁该部队（真 entity，直接 Destroy 即清除，无地图残留）并把兵力退回守军池。
@@ -238,6 +395,21 @@ public:
 	 * 对外公开（友军部队进军进城经 ArmySubsystem::ResolveEnterCity 调用）。
 	 */
 public:
-	UFUNCTION(BlueprintCallable, Category = "City|Recruit")
+	// 只有 C++ 调用（ArmySubsystem::ResolveEnterCity），蓝图 0 命中 → 不暴露给蓝图。
+	UFUNCTION()
 	void Reinforce(AHexSoldier* Unit, int32 Amount = 0);
+
+private:
+	/** 把人口按"农田优先"分配到本城各建筑的岗位（产出前重算一次，全局重排、不残留上回合） */
+	void AssignWorkersToBuildings();
+
+	/** 本回合粮产出 = Σ 建筑(在岗 × FoodPerWorker) + 城心保底，含围城减半。ProduceResources 与 GetFoodPerTurn 共用同一口径 */
+	int32 ComputeFoodYield() const;
+
+	/** 人口吃粮 + 增长/饿死（ProduceResources 的私有步骤，不单独暴露）：
+	 *  从库存扣人口吃粮；缺粮按缺口比例饿死人口（完全断粮按 FamineStarveRate）；
+	 *  吃饱则按净粮（GrossFoodYield − 人口吃 − 军队维持费）累进成长进度，够一级即 +1 人（封顶）。
+	 *  @param GrossFoodYield 本回合已算好的产粮（避免再算一遍）
+	 *  @return 本回合净粮（供日志） */
+	int32 SettlePopulationFood(int32 GrossFoodYield);
 };

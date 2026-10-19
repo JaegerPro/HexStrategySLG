@@ -139,7 +139,7 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TroopVisual")
     void PlayIdle();
 
-    /** 播放攻击表现（由所属士兵 PlayAttack 转发；协调播攻击动画一次后回到 idle）。 */
+    /** 播放攻击表现（由所属士兵 ExecuteAttack 转发；协调播攻击动画一次后回到 idle）。 */
     UFUNCTION(BlueprintCallable, Category = "TroopVisual")
     void PlayAttack();
 
@@ -159,6 +159,24 @@ public:
     UFUNCTION(BlueprintPure, Category = "TroopVisual|Diag")
     int32 GetOnScreenTroopMeshCount() const;
 
+    /** 诊断：按当前 LOD 级别统计"屏内"小兵数量（下标=LOD 级别）；返回该网格的 LOD 总级数（<=1 即无可用 LOD）。
+     *  用来确认 LOD 是"没配"还是"配了没生效"：级数>1 但分布全压在 0，说明切换距离设小了。 */
+    UFUNCTION(BlueprintCallable, Category = "TroopVisual|Diag")
+    int32 GatherOnScreenTroopLODCounts(TArray<int32>& OutPerLODCount) const;
+
+    /**
+     * 【性能 · 2026-09-24】小兵轻量模式切换：把"阴影 / 光追"这套渲染开关按当前控制台变量
+     * `Hex.TroopLight` 重新算一遍（**不动兵力、不删已在场的小兵**，只改渲染开关）。
+     * 对**已存在**的军队立即生效；之后新建/补建的小兵在建兵时读同一个开关。
+     *
+     * 为什么要有它：录制长局时"一帧里新建上百个骨骼组件 + 数千骨骼网格的阴影/HWRT"会把 GPU 打到挂起
+     * （实测 2026-09-24：`GPU crash detected` / `Device state: Hung` / `Adapter reset occurred`，
+     * 显存只用了 3.78GB/7.04GB ⇒ 不是显存爆，是尖峰）。
+     * 每队上限（轻量模式 8 个）**只影响之后补建的数量**，所以录长局请先开开关、再从 T0 放回放。
+     */
+    UFUNCTION(BlueprintCallable, Category = "TroopVisual|Perf")
+    void ApplyPerfSwitches();
+
     /** 按当前兵力刷新小兵组件数。bForceRebuild=true 先清空重建（换网格/间距用）。
      *  解耦约定：本函数只"增量补充"小兵，绝不在此销毁——兵力减少改由
      *  SilentlyRemoveTroops / PlayCombatLossDeath / PlayDeath 显式负责（带意图）。
@@ -177,7 +195,22 @@ public:
      *  与战斗死亡路径（PlayCombatLossDeath / PlayDeath）互斥，且不被通用刷新调用。 */
     void SilentlyRemoveTroops(int32 RemoveCount);
 
+    /**
+     * 取消"待触发的死亡收尾"（清定时器 + 代数自增，双保险）。
+     * 为什么需要：尸体现在**当帧就还池**（`UHexMapSubsystem::ReleaseEntity` 的逻辑与表现已拆开），
+     * 而这具尸体可能在死亡动画演完前就被复用成新兵 —— 若不取消，旧尸体的收尾回调会打到新兵身上
+     * （误隐藏 / 误收尾）。由 `AHexSoldier::ResetForReuse` 在视觉复位前调用。
+     */
+    UFUNCTION(BlueprintCallable, Category = "TroopVisual")
+    void CancelPendingDeath();
+
 protected:
+    // 【每帧建兵预算】本帧额度用尽时登记"下一帧继续建"（只登记一次；RefreshTroopMeshes 幂等，重入即接着建）。
+    void ScheduleMeshCatchUp();
+
+    // 是否已排过"下一帧继续建"的回调（防止一次刷新排出多个同帧回调）。
+    bool bMeshCatchUpScheduled = false;
+
     virtual void BeginPlay() override;
     virtual void OnRegister() override;
 
@@ -227,11 +260,15 @@ private:
     /** 覆灭：把当前全部在场小兵逐个走 KillMeshWithDeathAnim，随后移出管理数组由各自定时器销毁。 */
     void PlayDeathOnAllMeshes();
 
-    /** 定时器回调：死亡动画播完后触发所属士兵的 OnDeath（蓝图销毁等）并摧毁整队。 */
+    /** 定时器回调：死亡动画播完后的收尾（隐藏尸体 + 整队还池）。原"触发蓝图 OnDeath"已于 2026-09-18 删除。 */
     void OnDeathAnimFinished();
 
     FTimerHandle HitFlashTimerHandle;
     FTimerHandle AttackReturnTimerHandle;
+    FTimerHandle DeathFinishTimerHandle;   // 死亡收尾定时器（可被 CancelPendingDeath 清掉）
+
+    /** 死亡演出代数：PlayDeath / CancelPendingDeath 各自增；回调只在代数未变时生效。 */
+    int32 DeathGeneration = 0;
 
     /** 从所属单位(AHexGarrisonEntity)读当前兵力。 */
     int32 GetOwnerTroops() const;

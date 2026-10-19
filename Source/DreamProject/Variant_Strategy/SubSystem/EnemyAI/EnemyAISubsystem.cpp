@@ -1,19 +1,36 @@
 // EnemyAISubsystem.cpp - 敌方 AI 总指挥（调度，不含行为逻辑）
 
 #include "EnemyAISubsystem.h"
+#include "ConfigInject.h"       // 启动即按配置表（Config/GameConfig.ini）注入同名字段
 #include "HexMathLibrary.h"     // UHexMathLibrary::HexDistance（峰值校准用不到，保头文件一致）
 #include "HAL/PlatformTime.h"   // FPlatformTime::Seconds（帧预算 + 单 action 耗时诊断）
-#include "BuildingSubsystem.h"  // BuildTurn 取 UBuildingSubsystem
+#include "BuildingSubsystem.h"  // GetBuild() 返回 UBuildingSubsystem
 #include "EnemyAIAction_CaptureCity.h" // 默认行动：攻城
 #include "EnemyAIAction_HuntArmy.h"     // 默认行动：攻军
 #include "EnemyAIAction_Reinforce.h"    // 默认行动：支援/防守
 #include "EnemyAIAction_Develop.h"      // 默认行动：发展
 #include "EnemyAIAction_Diplomacy.h"    // 默认行动：外交（结盟 / 宣战）
-#include "DiplomacySubsystem.h"         // BuildTurn 取 UDiplomacySubsystem
+#include "EnemyAIInfluence.h"           // 影响力场（只读观察）
+#include "DiplomacySubsystem.h"         // GetDip() 返回 UDiplomacySubsystem
+#include "HexActionLogSubsystem.h"      // 军队行动谱：驱动标注（AI 动作指到具体 action 类）
+#include "HexOperationLog.h"   // 操作谱（纯 debug）：记录 AI 的每一步决策
+
+void UEnemyAISubsystem::SetWorldSeed(int32 InSeed)
+{
+	// 回放注入点：必须在第一个敌人阶段之前调用 —— 阵营个性与建造选址都是从这个种子派生的，
+	// 晚了（本回合已经派生完）注入就只影响后续回合，重演不出来。
+	WorldSeed = static_cast<uint32>(InSeed);
+	bSeedInjected = true;   // 记一笔：OnWorldBeginPlay 不许再摇随机把它冲掉
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] AI 随机种已注入 = %u（回放模式：本局应与记录逐回合一致）"), WorldSeed);
+}
 
 void UEnemyAISubsystem::OnWorldBeginPlay(UWorld& World)
 {
-	WorldSeed = static_cast<uint32>(FMath::Rand()); // 本局随机种：让各阵营随机每局各异，避免每局 AI 一模一样
+	// 注入配置（[EnemyAISubsystem] 段，键带 . 会往下钻）；⚠ 配置表进程内只读一次 ⇒ 改完 ini 要重启编辑器
+	ConfigInject::ApplyTo(this);
+
+	LogOrRollWorldSeed();
+
 	Super::OnWorldBeginPlay(World);
 	if (bBound)
 	{
@@ -23,18 +40,54 @@ void UEnemyAISubsystem::OnWorldBeginPlay(UWorld& World)
 	{
 		TurnSys->OnEnemyPhaseStart.AddDynamic(this, &UEnemyAISubsystem::HandleEnemyPhase);
 		bBound = true;
+		InitActions();
+	}
+}
 
-		// 行动集为空时填入默认行动（优先级由各自 Score 决定，蓝图可覆盖/重排/增删）
-		if (Actions.Num() == 0)
-		{
-			Actions.Add(NewObject<UEnemyAIActionReinforce>(this));   // 支援/防守（老家告急优先）
-			Actions.Add(NewObject<UEnemyAIActionCaptureCity>(this)); // 攻城
-			Actions.Add(NewObject<UEnemyAIActionHuntArmy>(this));    // 攻军（猎杀边境敌兵）
-			Actions.Add(NewObject<UEnemyAIActionDevelop>(this));     // 发展
-			Actions.Add(NewObject<UEnemyAIActionAlly>(this));        // 外交：发起结盟请求
-			Actions.Add(NewObject<UEnemyAIActionConsiderAlliance>(this)); // 外交：应答结盟请求
-			Actions.Add(NewObject<UEnemyAIActionDeclareWar>(this));  // 外交：宣战（背刺）
-		}
+void UEnemyAISubsystem::LogOrRollWorldSeed()
+{
+	// 本局随机种；外部注入过就沿用它（否则再摇一次会冲掉回放种子，回放跑不出记录那一局）
+	if (bSeedInjected)
+	{
+		UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 本局 AI 随机种 = %u（外部注入，回放模式）"), WorldSeed);
+		return;
+	}
+	// 优先级：DefaultGame.ini 的 FixedWorldSeed（要复现某局时用）> 随机；取到就打印（"这局有意思，抄下来复现"）。
+	WorldSeed = (FixedWorldSeed != 0)
+		? static_cast<uint32>(FixedWorldSeed)
+		: static_cast<uint32>(FMath::Rand());
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 本局 AI 随机种 = %u（%s）"), WorldSeed,
+		FixedWorldSeed != 0
+			? TEXT("来自 DefaultGame.ini 的 FixedWorldSeed：固定复现")
+			: TEXT("随机；复现时把 SetWorldSeed / FixedWorldSeed 设成这个值"));
+}
+
+namespace
+{
+	// 建一个 action 并**当场办入职**：焊 Owner（无参 Score/Execute 的前提）+ 注入它自己的旋钮
+	//（ini 段名 = 类名，如 [EnemyAIActionDevelop]）。于是"装配行动集"里不再有第二遍遍历。
+	template <typename T>
+	T* MakeAction(UEnemyAISubsystem* Owner)
+	{
+		T* A = NewObject<T>(Owner);
+		A->Owner = Owner;
+		ConfigInject::ApplyTo(A);
+		return A;
+	}
+}
+
+void UEnemyAISubsystem::InitActions()
+{
+	// 行动集为空才装配（C++ 子类可在构造里预填）。优先级由各自 Score 决定，数组顺序无关。
+	if (Actions.Num() == 0)
+	{
+		Actions.Add(MakeAction<UEnemyAIActionReinforce>(this));   // 支援/防守（老家告急优先）
+		Actions.Add(MakeAction<UEnemyAIActionCaptureCity>(this)); // 攻城
+		Actions.Add(MakeAction<UEnemyAIActionHuntArmy>(this));    // 攻军（猎杀边境敌兵）
+		Actions.Add(MakeAction<UEnemyAIActionDevelop>(this));     // 发展
+		Actions.Add(MakeAction<UEnemyAIActionAlly>(this));        // 外交：发起结盟请求
+		Actions.Add(MakeAction<UEnemyAIActionConsiderAlliance>(this)); // 外交：应答结盟请求
+		Actions.Add(MakeAction<UEnemyAIActionDeclareWar>(this));  // 外交：宣战（背刺）
 	}
 }
 
@@ -42,9 +95,9 @@ void UEnemyAISubsystem::Deinitialize()
 {
 	// 复位分帧状态（Tick 由 FTickableGameObject 在 Super::Deinitialize 自动停，无需手动清定时器）
 	bRunningAI = false;
-	PendingPlans.Reset();
-	PlanIndex = 0;
-	LastPlanResetIndex = -1;
+	PendingFactions.Reset();
+	FactionIndex = 0;
+	LastResetIndex = -1;
 	if (UWorld* World = GetWorld())
 	{
 		if (UTurnSubsystem* TurnSys = World->GetSubsystem<UTurnSubsystem>())
@@ -87,60 +140,73 @@ namespace
 	}
 }
 
-FEnemyAITurn UEnemyAISubsystem::BuildTurn(EHexFaction SelfFaction, int32 PeakGarrison) const
+FEnemyAIPersonality UEnemyAISubsystem::GetPersonality(EHexFaction F) const
 {
-	FEnemyAITurn T;
-	if (UWorld* W = GetWorld())
+	// 蓝图 FactionPersonalities 有覆盖则用覆盖，否则按 枚举值 + 本局随机种 派生（天然错峰）
+	if (const FEnemyAIPersonality* Found = FactionPersonalities.Find(F))
 	{
-		T.World.Map = W->GetSubsystem<UHexMapSubsystem>();
-		T.World.Build = W->GetSubsystem<UBuildingSubsystem>();
-		T.World.Dip = W->GetSubsystem<UDiplomacySubsystem>();
+		return *Found;
 	}
-	T.World.SelfFaction = SelfFaction;
-	T.World.PeakGarrison = PeakGarrison;
+	return DeriveDefaultPersonality(F, WorldSeed);
+}
 
-	// 注入本阵营个性：蓝图 FactionPersonalities 有覆盖则用覆盖，否则用枚举值派生的默认（天然错峰）
-	if (const FEnemyAIPersonality* Found = FactionPersonalities.Find(SelfFaction))
-	{
-		T.World.Personality = *Found;
-	}
-	else
-	{
-		T.World.Personality = DeriveDefaultPersonality(SelfFaction, WorldSeed);
-	}
+int32 UEnemyAISubsystem::GetPeakGarrison(EHexFaction F) const
+{
+	const int32* P = PeakGarrisonByFaction.Find(F);
+	return P ? *P : 0;
+}
 
-	T.Cfg.SupplyRange = SupplyRange;
-	T.Cfg.EngageRange = EngageRange;
-	T.Cfg.DevelopCap = DevelopCap;
-	T.Cfg.AttackLine = AttackLine;
-	T.Cfg.ReserveFraction = ReserveFraction;
-	T.Cfg.MinReserve = MinReserve;
-	T.Cfg.bAttackNeutral = bAttackNeutral;
-	T.Cfg.DevelopBuildingType = DevelopBuildingType;
-	T.Cfg.MaxDevelopBuildings = MaxDevelopBuildings;
-	T.Cfg.HuntRange = HuntRange;
-	T.Cfg.DefendRange = DefendRange;
-	T.Cfg.DefenseReserveFraction = DefenseReserveFraction;
-	T.Cfg.MinLaunchForce = MinLaunchForce;
-	T.Cfg.EmergencyReserveFraction = EmergencyReserveFraction;
-	T.Cfg.EmergencyMinKeep = EmergencyMinKeep;
+UHexMapSubsystem* UEnemyAISubsystem::GetMap() const
+{
+	return GetWorld() ? GetWorld()->GetSubsystem<UHexMapSubsystem>() : nullptr;
+}
 
-	// 用本阵营个性调制"执行上下文"：每个阵营感知世界/阈值的尺度不同（这就是"不同上下文"的来源，
-	// 而非所有阵营共享同一套 Cfg）。底层倾向驱动感知半径、留守比例、发展封顶等 → 同一局面下行为各异。
-	const FEnemyAIPersonality& P = T.World.Personality;
-	const float Agg = P.Aggression, Def = P.Defensiveness, Exp = P.Expansionism;
-	T.Cfg.SupplyRange = FMath::RoundToInt(SupplyRange * (0.6f + 0.8f * Agg));
-	T.Cfg.EngageRange = FMath::RoundToInt(EngageRange * (0.5f + 1.0f * Agg));
-	T.Cfg.HuntRange   = FMath::RoundToInt(HuntRange   * (0.5f + 1.0f * Agg));
-	T.Cfg.DefendRange = FMath::RoundToInt(DefendRange * (0.5f + 1.0f * Def));
-	T.Cfg.ReserveFraction = FMath::Clamp(ReserveFraction - 0.25f * Agg + 0.20f * Def, 0.2f, 0.9f);
-	T.Cfg.DefenseReserveFraction = FMath::Clamp(DefenseReserveFraction + 0.25f * Def - 0.15f * Agg, 0.2f, 0.9f);
-	T.Cfg.EmergencyReserveFraction = FMath::Clamp(EmergencyReserveFraction + 0.15f * Def, 0.1f, 0.9f);
-	T.Cfg.MinReserve = FMath::RoundToInt(MinReserve * (1.2f - 0.5f * Agg));
-	T.Cfg.DevelopCap = FMath::RoundToInt(DevelopCap * (0.5f + 1.0f * Exp));
+UBuildingSubsystem* UEnemyAISubsystem::GetBuild() const
+{
+	return GetWorld() ? GetWorld()->GetSubsystem<UBuildingSubsystem>() : nullptr;
+}
 
-	T.Ledger.Books = CommandBudget;
-	return T;
+UDiplomacySubsystem* UEnemyAISubsystem::GetDip() const
+{
+	return GetWorld() ? GetWorld()->GetSubsystem<UDiplomacySubsystem>() : nullptr;
+}
+
+// 下面 7 个：公式与原 BuildTurn 的调制段逐字一致，只是改成"读的时候算"。
+int32 UEnemyAISubsystem::GetSupplyRange(EHexFaction F) const
+{
+	return FMath::RoundToInt(BaseParams.SupplyRange * (0.6f + 0.8f * GetPersonality(F).Aggression));
+}
+
+int32 UEnemyAISubsystem::GetEngageRange(EHexFaction F) const
+{
+	return FMath::RoundToInt(BaseParams.EngageRange * (0.5f + 1.0f * GetPersonality(F).Aggression));
+}
+
+int32 UEnemyAISubsystem::GetDefendRange(EHexFaction F) const
+{
+	return FMath::RoundToInt(BaseParams.DefendRange * (0.5f + 1.0f * GetPersonality(F).Defensiveness));
+}
+
+int32 UEnemyAISubsystem::GetMinReserve(EHexFaction F) const
+{
+	return FMath::RoundToInt(BaseParams.MinReserve * (1.2f - 0.5f * GetPersonality(F).Aggression));
+}
+
+float UEnemyAISubsystem::GetReserveFraction(EHexFaction F) const
+{
+	const FEnemyAIPersonality P = GetPersonality(F);
+	return FMath::Clamp(BaseParams.ReserveFraction - 0.25f * P.Aggression + 0.20f * P.Defensiveness, 0.2f, 0.9f);
+}
+
+float UEnemyAISubsystem::GetDefenseReserveFraction(EHexFaction F) const
+{
+	const FEnemyAIPersonality P = GetPersonality(F);
+	return FMath::Clamp(BaseParams.DefenseReserveFraction + 0.25f * P.Defensiveness - 0.15f * P.Aggression, 0.2f, 0.9f);
+}
+
+float UEnemyAISubsystem::GetEmergencyReserveFraction(EHexFaction F) const
+{
+	return FMath::Clamp(BaseParams.EmergencyReserveFraction + 0.15f * GetPersonality(F).Defensiveness, 0.1f, 0.9f);
 }
 
 void UEnemyAISubsystem::HandleEnemyPhase(int32 NewTurn)
@@ -160,51 +226,152 @@ void UEnemyAISubsystem::HandleEnemyPhase(int32 NewTurn)
 		return;
 	}
 
-	// 本回合所有 AI 阵营并行排队（顺序执行）。这里只做轻量的"校准峰值 + 建情境"，
-	// 不 spawn 任何实体；真正的 spawn 在 TickAI 每帧推进时分散发生，避免单帧卡死/崩溃。
-	const TArray<EHexFaction> AIFactions = MapSys->GetAIFactions();
-	PendingPlans.Reset();
-	for (const EHexFaction SelfFaction : AIFactions)
-	{
-		const TArray<AHexCity*> FactionCities = MapSys->GetCitiesOfFaction(SelfFaction);
-
-		// 校准该阵营自适应峰值：取当前最高守军，单调抬升（帝国体量增长 → 阈值随之抬高）
-		int32 CurMaxTroops = 0;
-		for (AHexCity* C : FactionCities)
-		{
-			if (C)
-			{
-				CurMaxTroops = FMath::Max(CurMaxTroops, C->GetTroops());
-			}
-		}
-		int32& Peak = PeakGarrisonByFaction.FindOrAdd(SelfFaction);
-		Peak = FMath::Max(Peak, CurMaxTroops);
-
-		FEnemyAIFactionPlan& Plan = PendingPlans.Emplace_GetRef();
-		Plan.Faction = SelfFaction;
-		Plan.Turn = NewTurn;
-		Plan.TurnCtx = BuildTurn(SelfFaction, Peak);
-		Plan.TurnCtx.World.Turn = NewTurn;       // 决策情境携带回合号（建造选址去重用）
-		Plan.TurnCtx.World.WorldSeed = WorldSeed; // 本局随机种：让选址每局不同（确定性、可复现）
-
-		const int32 EffectiveLine = EnemyAI::GetEffectiveAttackLine(Plan.TurnCtx);
-		const FEnemyAIPersonality& Pr = Plan.TurnCtx.World.Personality;
-		UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] === T%d 阵营%d 开始：命令书=%d，发展封顶=%d，城=%d，SupplyRange=%d，DefendRange=%d，阈值=%d（峰值=%d），攻%.2f/守%.2f/扩%.2f，W攻%.2f/发%.2f/守%.2f/交%.2f ==="),
-			NewTurn, static_cast<int32>(SelfFaction), CommandBudget, Plan.TurnCtx.Cfg.DevelopCap, FactionCities.Num(),
-			Plan.TurnCtx.Cfg.SupplyRange, Plan.TurnCtx.Cfg.DefendRange, EffectiveLine, Peak,
-			Pr.Aggression, Pr.Defensiveness, Pr.Expansionism, Pr.W_Attack, Pr.W_Develop, Pr.W_Defend, Pr.W_Diplomacy);
-	}
-
-	if (PendingPlans.Num() == 0)
+	// 本回合要跑的阵营名单（顺序执行）。这里只**排队**：不建计划、不 spawn、不校准 ——
+	// 每个阵营的准备（账 / 书 / 峰值 / 日志）留到 TickAI 轮到它时做（见 BeginFactionTurn）。
+	QueueFactions(MapSys);
+	if (PendingFactions.Num() == 0)
 	{
 		return;
 	}
 
-	PlanIndex = 0;
-	LastPlanResetIndex = -1; // 让 TickAI 首帧重置 exhausted
+	AICurrentTurn = NewTurn;   // 回合号整个敌人阶段不变，故在此设一次（阵营游标在轮到时设）
+	FactionIndex = 0;
+	LastResetIndex = -1;       // 让 TickAI 首帧给第一个阵营做入场准备
 	bRunningAI = true;
+
+	// 战略观察（只读）：每 N 回合一次、在任何 action 执行之前。
+	// 它不参与决策，放在这里只是为了"任何行动之前先看一眼地形与计划"。
+	ObserveStrategy();
 	// 此后每帧由 Tick() 调 TickAI 推进一步（执行一个 action），spawn 分散到多帧，
 	// 消除回合开始尖峰。无需定时器：随 World 每帧自然驱动，也不会有“间隔 0 不循环”的坑。
+}
+
+void UEnemyAISubsystem::QueueFactions(UHexMapSubsystem* MapSys)
+{
+	PendingFactions = MapSys->GetAIFactions();
+
+	// 【演示/测试用 · 2026-09-24】玩家阵营也交给 AI（默认关）。插在队头：Player = 1，比任何 FactionN 都小
+	// —— 保持"按枚举值排序"这条既有约定（决策顺序仍然可复现）。没有城就不加：玩家被灭了还跑一遍 = 白跑。
+	if (bAlsoDrivePlayerFaction && !PendingFactions.Contains(EHexFaction::Player)
+		&& MapSys->GetCitiesOfFaction(EHexFaction::Player).Num() > 0)
+	{
+		PendingFactions.Insert(EHexFaction::Player, 0);
+	}
+}
+
+void UEnemyAISubsystem::BeginFactionTurn(EHexFaction F)
+{
+	// 1) 换游标 —— 从这一刻起，"当前阵营"才真的是它
+	AICurrentFaction = F;
+
+	// 2) 整体重建本回合的账：加字段不用回来补清空（这是把它聚成结构的目的）
+	TurnState = FEnemyAITurnState{};
+
+	const TArray<AHexCity*> Cities = GetMap() ? GetMap()->GetCitiesOfFaction(F) : TArray<AHexCity*>();
+
+	// 3) 命令书 = 基数 + 每多一城加成（【称霸感】见 CommandBudgetPerExtraCity；默认 0 = 与城数无关）
+	TurnState.Books = CommandBudget + FMath::Max(0, Cities.Num() - 1) * CommandBudgetPerExtraCity;
+
+	// 4) 各 action 清自己的"本回合盒子"，并撤掉上一家留下的 exhausted 标记
+	for (UEnemyAIAction* A : Actions)
+	{
+		if (A)
+		{
+			A->bExhausted = false;
+			A->ResetTurnState();
+		}
+	}
+
+	// 5) 校准自适应峰值（跨回合持久，只增不减）
+	CalibratePeak(F, Cities);
+
+	// 6) 开始日志（须在游标已指向 F 之后：它按"当前阵营"取值）
+	LogFactionStart(F, Cities.Num());
+}
+
+void UEnemyAISubsystem::CalibratePeak(EHexFaction F, const TArray<AHexCity*>& Cities)
+{
+	// 取该阵营当前最高守军，单调抬升 —— 帝国体量增长 → 自适应阈值随之上抬。
+	// ⚠ 这是**跨回合持久**状态（只增不减、从不归零）：它埋在这里很容易被忽略，故单独成函数。
+	int32 CurMaxTroops = 0;
+	for (AHexCity* C : Cities)
+	{
+		if (C)
+		{
+			CurMaxTroops = FMath::Max(CurMaxTroops, C->GetTroops());
+		}
+	}
+	int32& Peak = PeakGarrisonByFaction.FindOrAdd(F);
+	Peak = FMath::Max(Peak, CurMaxTroops);
+}
+
+void UEnemyAISubsystem::LogFactionStart(EHexFaction F, int32 CityCount)
+{
+	// 纯日志：阈值 / 城数 / 本阵营个性。不参与任何决策。
+	// ⚠ 须在 AICurrentFaction 已指向 F 之后调用 —— GetEffectiveAttackLine 按"当前阵营"取值。
+	const FEnemyAIPersonality Pr = GetPersonality(F);
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] === T%d 阵营%d 开始：命令书=%d，城=%d，SupplyRange=%d，DefendRange=%d，阈值=%d（峰值=%d），攻%.2f/守%.2f/扩%.2f，W攻%.2f/发%.2f/守%.2f/交%.2f ==="),
+		AICurrentTurn, static_cast<int32>(F), CommandBudget, CityCount,
+		GetSupplyRange(F), GetDefendRange(F),
+		EnemyAI::GetEffectiveAttackLine(this), GetPeakGarrison(F),
+		Pr.Aggression, Pr.Defensiveness, Pr.Expansionism, Pr.W_Attack, Pr.W_Develop, Pr.W_Defend, Pr.W_Diplomacy);
+}
+
+void UEnemyAISubsystem::ObserveStrategy()
+{
+	// 【战略观察 · 2026-10-19】每回合重算"世界快照 + 战役计划"；日志仍按 InfluenceLogInterval 打。
+	// 两步有严格先后：**先建场，再用场**（战役的第①②③步都要读影响力）。
+	//
+	// ⚠ 它**不是**决策的一部分 —— 没有任何 action 读 Influence / Campaigns。
+	//   2026-10-13 试过一次接线（CaptureCity 改读战役目标），结果不好，已回退：
+	//     接线后 path-fail 11 → 909 → 1946、captures 12 → 7。
+	//     根因：战役目标"黏"住 → 全军反复往同一座城塞 → 城边落点被占满
+	//     （`取执行位置失败` 就是 GetStandGoal 失败 = 落点被别人占了）。
+	//     ⇒ "往一个方向使劲"不能实现成"所有人都盯同一座城"，缺的是**兵力分配**。
+	//     详见 Saved/Replay/playtest_wired_*.log 与那一轮的对照数字。
+	// 2026-10-19：从"每 N 回合算一次"改成"**每回合重算**" —— 战役层要接进决策，就必须是
+	// 本回合的意图，不能拿着 20 回合前的旧目标。日志仍按 InfluenceLogInterval 打
+	// （整张文本地图很贵，别每回合刷）。
+	const bool bLog = (AICurrentTurn <= 1)
+		|| (InfluenceLogInterval > 0 && (AICurrentTurn % InfluenceLogInterval) == 0);
+
+	// —— 1) 世界快照：影响力场（每回合重建；计时只在打日志时输出）——
+	const double FieldStart = FPlatformTime::Seconds();
+	EnemyAIInfluence::Rebuild(this, Influence);
+	const double FieldMs = (FPlatformTime::Seconds() - FieldStart) * 1000.0;
+	if (!Influence.IsValid())
+	{
+		return;
+	}
+
+	// —— 2) 基于快照的判断：战役计划（必须用刚建好的场）——
+	EnemyAICampaign::Rebuild(this, Influence, Campaigns);
+
+	if (!bLog)
+	{
+		return;   // 决策要数据，日志不要
+	}
+
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 影响力场构建 %.2fms（覆盖 %d 格 × %d 阵营，实际源=城+兵 %d 个）"),
+		FieldMs, Influence.Dim * Influence.Dim, Influence.Total.Num(), Influence.SourceCount);
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 影响力总量（各阵营城+兵辐射求和）：%s"),
+		*EnemyAIInfluence::FormatTotals(Influence));
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 威胁图 T%d（每格=该格最强阵营；.=无 1-9=阵营1-9 A-H=阵营10-17）：\n%s"),
+		AICurrentTurn, *EnemyAIInfluence::FormatThreatMap(Influence));
+	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 价值图 T%d（每格=该地价值，对数刻度 1-9；.=无）：\n%s"),
+		AICurrentTurn, *EnemyAIInfluence::FormatValueMap(Influence));
+
+	// 战役：每阵营一行（按阵营号排序 —— 顺序稳定，才能逐行对照）
+	TArray<EHexFaction> Keys;
+	Campaigns.GetKeys(Keys);
+	Keys.Sort([](EHexFaction A, EHexFaction B)
+	{
+		return static_cast<int32>(A) < static_cast<int32>(B);
+	});
+	for (EHexFaction F : Keys)
+	{
+		UE_LOG(LogEnemyAI, Log, TEXT("%s"), *EnemyAICampaign::FormatOne(AICurrentTurn, F, Campaigns[F]));
+	}
 }
 
 void UEnemyAISubsystem::Tick(float DeltaTime)
@@ -222,113 +389,197 @@ TStatId UEnemyAISubsystem::GetStatId() const
 
 void UEnemyAISubsystem::TickAI()
 {
-	// 时间预算驱动：本帧最多花 AIFrameBudgetMs 毫秒推进 AI，用完即让出剩余帧给游戏/渲染。
-	// 解决"每帧固定一个 action"的吞吐瓶颈：action 便宜时一帧连跑多个（AI 阶段大幅缩短），
-	// action 贵时也保证至少跑一个（绝无零进度帧）。单个 action 内部的耗时问题由下方诊断点名，另行优化。
+	// 时间预算：本帧最多花 AIFrameBudgetMs 毫秒，用完即让出剩余帧给游戏/渲染。
 	const double BudgetEnd = FPlatformTime::Seconds() + FMath::Max(0.05f, AIFrameBudgetMs) * 0.001;
+	UHexActionLogSubsystem* LogSys = GetWorld() ? GetWorld()->GetSubsystem<UHexActionLogSubsystem>() : nullptr;
 
-	for (;;)
+	while (TickOneStep(BudgetEnd, LogSys))
 	{
-		if (PlanIndex >= PendingPlans.Num())
-		{
-			FinishAI();
-			return;
-		}
-
-		FEnemyAIFactionPlan& Plan = PendingPlans[PlanIndex];
-
-		// 进入新阵营时重置 action 的 exhausted 标记（对标原 RunFactionTurn 每阵营重置一次）
-		if (PlanIndex != LastPlanResetIndex)
-		{
-			for (UEnemyAIAction* A : Actions)
-			{
-				if (A)
-				{
-					A->bExhausted = false;
-				}
-			}
-			LastPlanResetIndex = PlanIndex;
-		}
-
-		// 本阵营决策完成条件：命令书耗尽 或 无可行 action（与原 while 循环出口一致）
-		if (Plan.TurnCtx.Ledger.Books <= 0)
-		{
-			FinishPlan(Plan);   // ++PlanIndex，预算内继续下一阵营
-			continue;
-		}
-
-		// 每轮挑评分最高的可行 action（与原 while 每轮一致）
-		UEnemyAIAction* Best = nullptr;
-		float BestScore = 0.f;
-		for (UEnemyAIAction* A : Actions)
-		{
-			if (!A || A->bExhausted)
-			{
-				continue;
-			}
-			const float S = A->Score(Plan.TurnCtx);
-			if (S > BestScore)
-			{
-				BestScore = S;
-				Best = A;
-			}
-		}
-		if (!Best || BestScore <= 0.f)
-		{
-			FinishPlan(Plan);
-			continue;
-		}
-
-		// —— 单 action 耗时诊断：超过 1ms 直接点名（含 Score 挑选 + Execute）——
-		// 哪个 action 在"阻塞"帧，日志一眼可见；长期霸榜者优化其内部（限搜索半径/缓存寻路等）。
-		const double StepStart = FPlatformTime::Seconds();
-		const bool bExecuted = Best->Execute(Plan.TurnCtx);
-		const double CostMs = (FPlatformTime::Seconds() - StepStart) * 1000.0;
-		if (CostMs > 1.0)
-		{
-			UE_LOG(LogEnemyAI, Warning, TEXT("[EnemyAI] T%d 阵营%d action %s 耗时 %.2fms（阻塞帧元凶，需优化其内部）"),
-				Plan.Turn, static_cast<int32>(Plan.Faction), *Best->GetName(), CostMs);
-		}
-
-		if (bExecuted)
-		{
-			if (Cast<UEnemyAIActionCaptureCity>(Best) || Cast<UEnemyAIActionHuntArmy>(Best))
-			{
-				Plan.AttackActions++;
-			}
-			else if (Cast<UEnemyAIActionDevelop>(Best))
-			{
-				Plan.DevelopActions++;
-			}
-			else if (Cast<UEnemyAIActionReinforce>(Best))
-			{
-				Plan.DefendActions++;
-			}
-		}
-		else
-		{
-			Best->bExhausted = true;   // 本轮失败：预算内继续挑其它 action
-		}
-
-		// 预算用完：本帧到此为止，下帧继续
-		if (FPlatformTime::Seconds() >= BudgetEnd)
-		{
-			return;
-		}
 	}
 }
 
-void UEnemyAISubsystem::FinishPlan(FEnemyAIFactionPlan& Plan)
+bool UEnemyAISubsystem::TickOneStep(double BudgetEnd, UHexActionLogSubsystem* LogSys)
+{
+	// 名单跑完 → 收工
+	if (FactionIndex >= PendingFactions.Num())
+	{
+		FinishAI();
+		return false;
+	}
+
+	// 轮到新阵营 → 入场准备
+	if (FactionIndex != LastResetIndex)
+	{
+		BeginFactionTurn(PendingFactions[FactionIndex]);
+		LastResetIndex = FactionIndex;
+	}
+
+	// 本阵营收工条件：没书了 / 没有可行 action（换下一阵营，不受预算判断影响）
+	if (TurnState.Books <= 0)
+	{
+		FinishPlan();
+		return true;
+	}
+	UEnemyAIAction* Best = PickBestAction();
+	if (!Best)
+	{
+		FinishPlan();
+		return true;
+	}
+
+	ExecuteOneStep(*Best, LogSys);
+	return FPlatformTime::Seconds() < BudgetEnd;   // 预算用完 → 本帧到此为止，下帧继续
+}
+
+UEnemyAIAction* UEnemyAISubsystem::PickBestAction() const
+{
+	UEnemyAIAction* Best = nullptr;
+	float BestScore = 0.f;
+	for (UEnemyAIAction* A : Actions)
+	{
+		if (!A || A->bExhausted)
+		{
+			continue;
+		}
+		const float S = A->Score();
+		if (S > BestScore)
+		{
+			BestScore = S;
+			Best = A;
+		}
+	}
+	return Best;   // 分数 <= 0 视为"不可行"，同样返回 nullptr
+}
+
+void UEnemyAISubsystem::ExecuteOneStep(UEnemyAIAction& Action, UHexActionLogSubsystem* LogSys)
+{
+	// 驱动标注 + 操作谱（纯 debug）：把"这一步是哪个 action 干的"记进谱。
+	// 谱的记录必须在 Scope 内 —— 出了作用域驱动链就弹掉了，谱里会变成 "-"。
+	const double StepStart = FPlatformTime::Seconds();
+	bool bExecuted = false;
+	{
+		FScopedActionDriver Scope(LogSys, FString::Printf(TEXT("EnemyAI:%s"), *Action.GetName()));
+		bExecuted = Action.Execute();
+		HexOperationLog::Record(this, AICurrentFaction, TEXT("AI决策"),
+			FString::Printf(TEXT("%s -> %s"), *Action.GetName(), bExecuted ? TEXT("执行成功") : TEXT("执行失败")));
+	}
+
+	// 超 1ms 点名：长期霸榜者 = 阻塞帧的元凶，优化它内部
+	const double CostMs = (FPlatformTime::Seconds() - StepStart) * 1000.0;
+	if (CostMs > 1.0)
+	{
+		UE_LOG(LogEnemyAI, Warning, TEXT("[EnemyAI] T%d 阵营%d action %s 耗时 %.2fms（阻塞帧元凶，需优化其内部）"),
+			AICurrentTurn, static_cast<int32>(AICurrentFaction), *Action.GetName(), CostMs);
+	}
+
+	if (!bExecuted)
+	{
+		Action.bExhausted = true;   // 本轮失败：预算内继续挑其它 action
+		return;
+	}
+	CountActionForLog(Action);
+}
+
+void UEnemyAISubsystem::CountActionForLog(UEnemyAIAction& Action)
+{
+	// 计数（仅用于结束日志）
+	if (Cast<UEnemyAIActionCaptureCity>(&Action) || Cast<UEnemyAIActionHuntArmy>(&Action))
+	{
+		TurnState.AttackCount++;
+	}
+	else if (Cast<UEnemyAIActionDevelop>(&Action))
+	{
+		TurnState.DevelopCount++;
+	}
+	else if (Cast<UEnemyAIActionReinforce>(&Action))
+	{
+		TurnState.DefendCount++;
+	}
+}
+
+void UEnemyAISubsystem::FinishPlan()
 {
 	UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] === T%d 阵营%d 结束：剩余书=%d，攻城/攻军=%d 次，支援=%d 次，发展=%d 次 ==="),
-		Plan.Turn, static_cast<int32>(Plan.Faction), Plan.TurnCtx.Ledger.Books, Plan.AttackActions, Plan.DefendActions, Plan.DevelopActions);
-	++PlanIndex;
+		AICurrentTurn, static_cast<int32>(AICurrentFaction), TurnState.Books,
+		TurnState.AttackCount, TurnState.DefendCount, TurnState.DevelopCount);
+	++FactionIndex;
 }
 
 void UEnemyAISubsystem::FinishAI()
 {
 	bRunningAI = false;
-	PendingPlans.Reset();
-	PlanIndex = 0;
-	LastPlanResetIndex = -1;
+	PendingFactions.Reset();
+	FactionIndex = 0;
+	LastResetIndex = -1;
 }
+
+// 控制台命令 Hex.AI.Budget：只改内存里的每回合命令书（对照实验用，不动默认、不写盘）
+static FAutoConsoleCommandWithWorldAndArgs GHexAIBudgetCmd(
+	TEXT("Hex.AI.Budget"),
+	TEXT("改 AI 每回合命令书：Hex.AI.Budget <基数> [每多一城额外书]（对照实验用；默认 10 / 0 不变）。"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld* World)
+		{
+			UEnemyAISubsystem* AI = World ? World->GetSubsystem<UEnemyAISubsystem>() : nullptr;
+			if (!AI)
+			{
+				return;
+			}
+			if (Args.IsValidIndex(0))
+			{
+				AI->CommandBudget = FCString::Atoi(*Args[0]);
+			}
+			if (Args.IsValidIndex(1))
+			{
+				AI->CommandBudgetPerExtraCity = FCString::Atoi(*Args[1]);
+			}
+			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 命令书 = %d（每多一城 +%d）"),
+				AI->CommandBudget, AI->CommandBudgetPerExtraCity);
+		}));
+
+// 控制台命令 Hex.AI.TargetWeight：改选目标的距离权重（只改内存值，默认 100）
+static FAutoConsoleCommandWithWorldAndArgs GHexAITargetWeightCmd(
+	TEXT("Hex.AI.TargetWeight"),
+	TEXT("改攻城选目标距离权重：打分=守军+格数×本值（默认 100；调大=更就近，调小=更哪弱打哪）。"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld* World)
+		{
+			UEnemyAISubsystem* AI = World ? World->GetSubsystem<UEnemyAISubsystem>() : nullptr;
+			if (AI && Args.IsValidIndex(0))
+			{
+				AI->BaseParams.TargetDistanceWeight = FCString::Atoi(*Args[0]);
+				UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 选目标距离权重 = %d（下一回合生效）"), AI->BaseParams.TargetDistanceWeight);
+			}
+		}));
+
+// 控制台命令 Hex.AI.ConscriptRatio：改从军率上限（只改内存值，默认 0.3）
+static FAutoConsoleCommandWithWorldAndArgs GHexAIConscriptRatioCmd(
+	TEXT("Hex.AI.ConscriptRatio"),
+	TEXT("改从军率上限：总人力(在民人口+在役兵)×此值 = 允许的在役兵；0=关闭该约束退回旧行为。默认 0.3。"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld* World)
+		{
+			UEnemyAISubsystem* AI = World ? World->GetSubsystem<UEnemyAISubsystem>() : nullptr;
+			if (AI && Args.IsValidIndex(0))
+			{
+				AI->BaseParams.MaxConscriptionRatio = FMath::Clamp(FCString::Atof(*Args[0]), 0.f, 1.f);
+				UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 从军率上限 = %.2f（下一回合生效）"), AI->BaseParams.MaxConscriptionRatio);
+			}
+		}));
+
+// 控制台命令 Hex.PlayerAI：玩家阵营也交给 AI（无人值守长跑用；默认关）
+static FAutoConsoleCommandWithWorldAndArgs GHexPlayerAICmd(
+	TEXT("Hex.PlayerAI"),
+	TEXT("玩家阵营是否也交给 AI 接管（1=是；做展示/无人长跑用，默认 0）"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld* World)
+		{
+			UEnemyAISubsystem* AI = World ? World->GetSubsystem<UEnemyAISubsystem>() : nullptr;
+			if (!AI)
+			{
+				return;
+			}
+			const bool bOn = Args.IsValidIndex(0) ? (FCString::Atoi(*Args[0]) != 0) : true;
+			AI->bAlsoDrivePlayerFaction = bOn;
+			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 玩家阵营交由 AI 接管 = %s"), bOn ? TEXT("开") : TEXT("关"));
+		}));

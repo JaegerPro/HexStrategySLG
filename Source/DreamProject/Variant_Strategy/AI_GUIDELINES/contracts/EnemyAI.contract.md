@@ -17,15 +17,23 @@
 
 - **行动集**：`Actions`（`TArray<UEnemyAIAction*>`）——**数组顺序即优先级**，蓝图可增删/重排，无需改 C++
 - **内置行为**：`EnemyAIAction_CaptureCity`（攻城）/ `_HuntArmy`（攻军）/ `_Reinforce`（支援）/ `_Develop`（发展）/ `_Diplomacy`（外交）
-- **预算与节奏**：`CommandBudget(4)`（每回合命令书上限）、`AIFrameBudgetMs(2.0)`（每帧时间预算）、`DevelopCap(4)`
-- **阈值**：`AttackLine(0=自适应)`、`ReserveFraction(0.6)`、`MinReserve(1500)`、`MinLaunchForce(30)`
-- **范围**：`SupplyRange(8)`、`EngageRange(3)`、`HuntRange(5)`、`DefendRange(4)`
-- **留守底线**：`DefenseReserveFraction(0.5)`、`EmergencyReserveFraction(0.25)`、`EmergencyMinKeep(10)`
-- **发展**：`DevelopBuildingType(Market)`、`MaxDevelopBuildings(2)`、`bAttackNeutral(true)`
+- **预算与节奏**：`CommandBudget(10)`（每回合命令书基数，2026-09-24 由 4 定板为 10，与玩家 `PlayerCommandMax` 同额）、`CommandBudgetPerExtraCity(0)`、`AIFrameBudgetMs(2.0)`（每帧时间预算）
+- **决策期参数表（2026-09-30 定板）**：阈值 / 范围 / 留守底线 / 发展类旋钮**全部收进 `FEnemyAIParams`**（`UEnemyAISubsystem::BaseParams`，Details 折叠成一组）：`AttackLine(0=自适应)`、`ReserveFraction(0.6)`、`MinReserve(1500)`、`MinLaunchForce(30)`、`SupplyRange(0=不设限；2026-09-24 由 8 定板为 0)`、`EngageRange(3)`、`DefendRange(4)`、`DefenseReserveFraction(0.5)`、`EmergencyReserveFraction(0.25)`、`EmergencyMinKeep(10)`、`bAttackNeutral(true)`、`TargetDistanceWeight(100)`、`MaxConscriptionRatio(0.3)`。
+（`DevelopCap` / `DevelopBuildingType` / `MaxDevelopBuildings` 已随 `TryBuild`/`TryConscript` 搬进 `EnemyAIActionDevelop` **自己的字段** —— 见下"共享查询"节。）
+- **规则（加新参数前先看这条）**：**配置住在"读它的人"身上**。① 被多处 / 共享查询读 → `FEnemyAIParams`（加旋钮只改这一个结构体，不用再动别处）；② **独占** → 用它那个 action，范例 `UEnemyAIActionHuntArmy::HuntRange`（按性格调制的公式也一并搬进该 action）。**参数表只有一份实例** `UEnemyAISubsystem::BaseParams`（ini / Details / 控制台改它）；"按阵营个性调制出来的生效值"由子系统 `GetXxxRange(Faction)` 现算，不再往别处拷副本。CVar 改的是 `BaseParams.X`。
+- **上下文结构体已删除（2026-09-30）**：原先的 `FEnemyAITurn`（`World` + `Books` 的"上帝结构体"）已移除。action 的 `Score()` / `Execute()` 改成**无参**，要什么问 `Owner`（= `UEnemyAISubsystem`）：
+  `Owner->GetMap()` / `GetBuild()` / `GetDip()` / `GetFaction()` / `GetTurn()` / `Books()` / `ConsumeBook()`，按个性调制的走 `Owner->GetSupplyRange(Faction)` 等。
+  本回合"已用过"的记号（已出兵的城 / 已指挥的兵 / 剩余命令书）本来就是子系统成员，`Ledger` 随之消失。**加新行为 = 只加一个 action 文件，不碰任何共享结构。**
+- **参数表可外部化（2026-09-30）**：`FEnemyAIParams`（`BaseParams`）的旋钮可写进 `Config/GameConfig.ini` 的 `[EnemyAISubsystem]` 段，键为 `BaseParams.字段名`（如 `BaseParams.EngageRange = 4`）；由 `UEnemyAISubsystem::OnWorldBeginPlay` 最前面调 `ConfigInject::ApplyTo(this)` 注入。⚠ 配置表在**进程内只读一次**（`ConfigInject.cpp` 的 `LoadTable` 是函数内 static），改完 ini 要**重启编辑器**（只重开 PIE 不重读）；不用重编译。段内也能写子系统自身字段（`CommandBudget` 等，无前缀）。⚠ ini 里的值是**基准值**，按阵营个性调制后才生效（`SupplyRange` / 各 `*ReserveFraction` 等），运行期真实值看 `[EnemyAI] === T? 阵营? 开始` 日志。
 - **个性**：`FactionPersonalities`（逐阵营评估权重覆盖；留空则按枚举值+本局随机种自动派生）
 
 **共享查询**（`EnemyAIQueries.h`，`EnemyAI` 命名空间的 free function，**非 UFUNCTION，蓝图不可见**）：
-`GetEffectiveAttackLine` / `FindWeakestReachableCity` / `FindHostileArmyNear` / `FindHostileArmyNearOurCities` / `FindThreatenedOwnCity` / `CountIdleSoldiers` / `CountOverflowCities` / `CountBelowThresholdCities` / `CountDraftableCities` / `TryBuild` / `TryConscript` / `AcquireCombatUnit`
+第一个参数统一是"要问谁拿世界 / 状态"：只读查询收 `const UEnemyAISubsystem*`，会改状态 / 扣书的（`AcquireCombatUnit`）收 `UEnemyAISubsystem*`。
+`GetEffectiveAttackLine` / `FindWeakestReachableCity` / `FindHostileArmyNear` / `FindThreatenedOwnCity` / `CountIdleSoldiers` / `CountOverflowCities` / `AcquireCombatUnit` / `IsHuntableEnemy` / `CollectHostileSoldiers` / `CollectHostileCities` / `IsManpowerLimited` / `ExtraConscriptableByManpower` / `GetManpowerTroopCap`
+**这儿只放"真有 ≥2 个消费者"的东西**（2026-09-30 定板）。判据是**数"谁调它"**（含内部调用），只数 1 个就搬走：
+- 1 个消费者 → 搬进那个 action（已搬：`TryBuild`/`TryConscript`/`CountBelowThresholdCities` → `UEnemyAIActionDevelop`；`CountDraftableCities` → `_Reinforce`；`FindHostileArmyNearOurCities` → `_HuntArmy`）
+- 随它搬的还有**只被它读的旋钮**：那些旋钮变成该 action 自己的 `UPROPERTY`，ini 段名 = 类名（如 `[EnemyAIActionDevelop]`）—— 由 `UEnemyAISubsystem::OnWorldBeginPlay` 对每个 action 调 `ConfigInject::ApplyTo` 注入
+- 被"搬走的函数 + 留在共享层的函数"共用的私有助手，提为公开（`CollectHostileSoldiers` / `CollectHostileCities` 就是这么来的）
 
 ## 依赖的其它模块
 - `TurnSubsystem`：`OnEnemyPhaseStart`（在 `OnTurnAdvanced` 之后广播，本模块据此同步决策）

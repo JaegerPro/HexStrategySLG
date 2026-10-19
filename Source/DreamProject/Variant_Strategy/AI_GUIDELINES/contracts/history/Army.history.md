@@ -221,3 +221,75 @@
   - **为何不改用"委托加参数"**：减员发生在 `OnTroopsChanged(int32)` 委托回调中，该委托签名写死 `int32` 且 `BlueprintAssignable`（士兵+城池共用、UI/飘字绑定），加 bool 须改基类签名并破坏所有蓝图绑定，得不偿失；显式战斗方法无需动委托与蓝图。
 - 文档同步：本契约 §8 死亡段改为"战斗路径显式驱动"，并写明不用委托参数的理由；本契约 §9 本条改写。
 - 自检：改的文件全在名下（§1：Entity/TroopVisualComponent.* 与 HexSoldier.cpp 的 `TakeDamageAmount` 未致命分支）；未动只读禁区（§2）；两个 cpp clang lint 均 0 错误。
+
+### 2026-09-16 · 命令书判费改为按"内容"（跨回合重下同一条命令不再扣书）
+- **用户反馈**：下回合又下达了**同样的任务**，命令书又被扣了一次——"虽然逻辑是这么写的，但感觉不太合适"。
+- **根因**：判费只看回合、不看内容。`SetMission` 原判据是 `LastMissionTurn != CurTurn`，于是"跨回合重下一条一模一样的命令"与"改一条新命令"代价完全相同。
+- **规则修正（语义）**：命令书该约束的是"你下了几个**新决定**"，不是"你点了几次**确认**"。部队还在路上、什么都没变，下回合把同一个进军令再说一遍是空操作，不该收费。
+- **实现**：
+  - 新增 `FHexMission::IsSameAs()`（`HexSoldier.h`），比较"玩家表达了什么"：`Type` + `BuildType` + 目标。**有实体目标时只比实体指针、忽略 `TargetCoord`**——实体任务的目标格是从实体身上解析出来的（见 `SetMission` 里"目标格必须解析后再记"那段），拿原始字段参与比较只会引入假差异；无实体目标（纯移动/建造）时才比坐标。
+  - **刻意不把路线 `Waypoints` 纳入判据**：重下同一条命令时部队已经挪过位置，重算出的路线必然不同；一旦比它，"空操作"永远判不出来，等于白改。
+  - `SetMission` 判据改为 `LastMissionTurn != CurTurn && bChanged`，其中 `bChanged = !CurrentMission.IsSameAs(InMission)`（此刻 `CurrentMission` 仍是旧任务，函数末尾才赋值）。
+- **行为变化**：① 跨回合重下同一命令 → 免费，但 `RerouteToGoal` 照跑（"不扣书"≠"什么都不做"，路径该重算还重算）；② 命令书为 0 时重下同一命令**不再被拒绝**——原来会在扣费失败处直接 `return`，连"确认一下现有命令"都做不到。
+- **相邻确认（不改）**：`HexCity` 的建造 / 征兵扣书是**一次性动作**（造一次收一次；建造失败还会 `RefundPlayerCommand` 退回），不存在"重下同一命令"的语义，与本次无关。`LastMissionTurn` 在 `ResetForReuse` 里清零，池复用者不会继承前世的已扣书标记，已核。
+- **为何不把规则写进 `Army.contract.md`**：该契约 §8 标题即"已知现状（**接手时已有，非我本次新增**）"，§9 已归档历史并注明"不要在本文追加"，故本文没有承载"新增规则"的合适位置，只记本历史文件。
+- 文档同步：`HexSoldier.h` 中 `LastMissionTurn` 的注释同步改写（原文"跨回合再改视为新指令、再扣 1 本"已不准确）。
+- 自检：改的文件全在名下（§1：`Entity/HexSoldier.h` / `.cpp`）；未动只读禁区（§2）；新接口 `IsSameAs` 为纯 C++ 逻辑查询、无需蓝图暴露。编译验证**待用户 build**——本轮改动了 UObject 头文件而未重跑 UHT，IDE lint 全是由过期 `.generated.h` 引起的噪音（首条即 `unknown type name 'FID_..._Entity_HexSoldier_h_121_PROLOG'`，其后 `Cannot initialize object parameter...` 均为连锁崩溃），不可作为判据；代码正确性依据是逐行读回的定义与唯一引用点（`HexSoldier.h:99` ↔ `HexSoldier.cpp:1011`）。
+
+### 2026-09-18 · 断粮落地（`bSupplied` 从"死值"变成有后果的状态）+ HUD 头顶标记
+- **用户需求**：加断粮逻辑，参照三国志14，并且要在 HUD 上标出来。
+- **起点（本轮之前的状态）**：`bSupplied` **已经存在**——`HexSoldier::CheckSupply()` 用 `IsUnitSupplied` 做 BFS 判定"己方涂色链能否连回母城"，但正如它自己的注释所写："本状态目前**没有任何消费者**，断粮在游戏里还只是一个值、没有后果；要不要给它效果（饿死/降攻/停补），是设计决定，待定。" 本轮就是把这句话兑现。
+- **原作依据（查证 + 置信度）**：
+  - 中高置信（两个独立来源表述一致）：**部队的粮由出阵城市供给；部队与该城的涂色连线（粮道）被切断后，从【下回合起】士气下降 + 足止 + 混乱**，兵力持续下降。
+  - 高置信（实测贴）：城市 10000 兵/旬耗 333 粮 ≈ 0.033/兵·旬 —— 本项目 `FoodUpkeepPerTroop=3` 早已对齐。
+  - **没查到的**：官方《部队命令》说明书页**完全没提补给与命令书规则**，所以没有权威答案可依；下面的映射是按语义做的，不是照抄数值。
+- **映射（不新造"士气"系统，只用现成旋钮）**：
+  | 三国志14 | 本项目 |
+  |---|---|
+  | 混乱 / 作战效率降低 | 断粮时 `GetAttackPower()` × `StarveAttackMultiplier`（默认 0.5） |
+  | 兵力持续下降 | 每大回合按 `StarveTroopLossRate`（默认 0.05）饿散兵员 |
+  | "下回合起" | 惩罚只在 `OnNewTurn` 结算 → 切断后最早下个大回合才掉兵 |
+  | 士气 / 足止 / 停补 | **有意不实现**（本项目无士气系统；每小回合固定走 1 格，卡死会毁掉节奏；补兵入口分散在多处，漏一个就会出现"断粮还能补兵"的假象） |
+- **实现**：
+  - `HexSoldier.h`：新增 `IsStarving()`（`!bSupplied && Troops>0`，BlueprintPure）、`StarveAttackMultiplier` / `StarveTroopLossRate`（均 `EditAnywhere`，设 1.0 / 0 可单独关掉对应惩罚）、`ApplyStarvation()`。
+  - `GetAttackPower()`：断粮时乘降攻系数。**判据用实时 `IsStarving()`**（不是大回合旗标）——战斗在小回合里结算，若等到大回合才降攻，这一整回合就白挨打。两条惩罚粒度不同是有意的。
+  - `OnNewTurn` 顺序改为 **`CheckSupply()` → `ApplyStarvation()` → `ConsumeUpkeep()`**（原 `CheckSupply()` 在最后）。前移是必须的：否则断粮结算读的是旧状态、白送一个回合宽限。`ConsumeUpkeep` 不读 `bSupplied`，前移无副作用。
+  - `ApplyStarvation()`：`RoundToInt(Troops × Rate)` 且**至少掉 1 兵**（否则兵力少时取整恒为 0，"断粮"对小部队形同不存在）；走 `OnTroopsSilentlyLost` + `SetTroops`，与粮尽同一条非战斗减员通道（静默销毁 mesh、不播死亡动画）。
+  - **刻意不引入任何新的每实例状态**（没有"连续断粮回合数"计数器）："只在大回合结算"本身就天然给出"下回合起"，少一份状态 = 少一个池复用漏点、少一条状态指纹缺口。
+  - `CheckSupply()` 翻转时写谱 + 对玩家阵营发一条战报（**只发一次**，不是每回合）。战报放这里而不是 `ApplyStarvation`——后者每回合都跑，放那儿等于每回合刷屏。
+  - `HexAction.h`：新增 `EHexActionType::Starved`（断粮减员）与 `Supplied`（粮道恢复），延续"凡是改变局面的事实都要进谱"的约定；有始有终，谱上才读得出因果。
+- **HUD（`UI/HexBillboardRenderer.h` / `.cpp`）**：军队头顶条右端外侧打一个红底"断粮"徽标。
+  - **为什么不复用军粮条**：军粮条画的是 `GetFoodPercent()`（库存/天数），而**断粮是粮道被切断**——部队自带粮可能还是满的，光看条完全看不出异常，玩家只会看到部队莫名掉兵。两条信息正交，必须分开标。
+  - 新增 `bShowStarveBadge` / `StarveBadgeText`（默认"断粮"）/ `StarveBadgeColor` / `StarveBadgeTextColor` / `StarveBadgeTextScale` / `StarveBadgeGap`，以及私有绘制助手 `DrawBadge`（实色底 + 细描边文字，不复用 `DrawTextLine` 以免它的半透明底衬弄脏红底）。
+  - 字体取 `TextFont`（与数据行同一份中文字体）："断粮"是中文，用引擎自带字体会显示方块——这是本渲染器已知的一类坑。
+- **⚠ 越界报备**：`UI/*` 属本契约 §2 只读禁区。本轮因为用户直接要求"要在 HUD 上标出来"而动手改了 `HexBillboardRenderer.*`，按 §4 在此明确告知，未动 UI 的其它任何部分。
+- **两条惩罚会叠加，需知悉**：粮道断（`StarveTroopLossRate`）与粮尽（`FamineStarveRate`）是独立的两条，同时命中时一回合约掉 10%。两者成因不同（吃不上自己的粮 vs 粮道被断），故保留叠加；嫌狠就把任一条调小或设 0（都是 `EditAnywhere`）。
+- **确定性核查**：新增惩罚只依赖 `bSupplied`（已在状态指纹的"供给族"里）+ 两个配置常量，**未引入新的每实例状态**，故 `ResetForReuse` 与状态指纹均无需改动。
+- 文档同步：本契约 §8 新增"断粮（补给线断绝）当前规则"小节；本条进历史。
+- 自检：改的文件——`Entity/HexSoldier.h` / `.cpp`、`Entity/HexAction.h`（§1 名下）；`UI/HexBillboardRenderer.h` / `.cpp`（**只读禁区，用户直接要求，已报备**）。lint：3 个头文件与 `HexBillboardRenderer.cpp` 均 0 错误；`HexSoldier.cpp` 仅 `Line 3 included file` 一条，系改 UObject 头后未重跑 UHT 的过期 `.generated.h` 噪音（与上一轮同源），**待用户 build 验证**。
+
+### 2026-09-20 · 修两个"兵不动 / 乱动"的路由缺陷（到站卡死 + 中转点反复横跳）
+- **缘起**：用户报"army#0 中转移动有问题，那个士兵两格反复横跳"。查 `Saved/Logs/DreamProject.log`（2026-09-20 三次运行）后确认是**两个不同的缺陷**，且指纹特征可区分（见下方对照表）。
+- **缺陷 A · 到站卡死（09:24 那次运行）**
+  - **症状**：`BP_Army_C_0` 在 T1 按 `MoveTo(-2,1)` 走到 (-2,1) 后，T1/S3 与 T1/S4 两份 Replay 指纹**全通道完全相同**（`hash=E6CFECFA`），且每小回合各刷两条 `[寻路] 取执行位置失败（落点被占/任务已取消）`。
+  - **根因**：`FMissionRule::ResolveGoal`（坐标型默认规则，MoveTo 走它）用 `MapSys->GetEntityAt(DestCoord)` 判"落点被占即取消"。而单位每进入一格都会把自己登记在脚下那格（`AdvanceMove` → `UpdateEntityCell`）——**到站后 `GetEntityAt(落点)` 返回的占用者就是它自己** ⇒ `ResolveGoal` 恒 false ⇒ `GetStandGoal` 恒失败、`IsAtDestination` 恒 false ⇒ `Readiness` 恒 `NoPath` ⇒ 原地卡死。
+  - **决定性佐证（说明这是"漏写"而非"设计"）**：全工程其它所有"这格被占了吗"的判据都**显式豁免自己**——`FindStandoff` 的 `bIsCur || (IsCellFree(Cand) && !Occ)`、`HexSoldier.cpp` 移动截断的 `Blocker != this`、`HexMapSubsystem` 注册/迁移的 `Existing != Entity`。默认 `ResolveGoal` 是**唯一的例外**。
+  - **修**：`ResolveGoal` 里先判 `DestCoord == C.SelfCoord` → 直接成立（`OutGoal = DestCoord; return true;`）。**只豁免自己**，别人占着落点照旧取消，"被占即取消"语义不变。
+- **缺陷 B · 中转点反复横跳（09:22 / 09:25 两次运行）**
+  - **症状**：棋谱出现自相矛盾的记录——`EnterTile 起于(0,1) 路点=2 止于格(0,1) 余额=4.00→2.00 代价=[1.0,1.0]`：**起=止、净位移 0，却扣掉 2 点机动**，且连续多个小回合如此（`实体=24` 指纹不变）。玩家看到的正是"两格之间反复横跳"，机动额度全烧光。
+  - **根因**：`ExecuteMove` 的中转点清理**只比对"本步落点"**——`if (Waypoints.Num() > 0 && FinalCoord == Waypoints[0]) Waypoints.RemoveAt(0);`。而一小回合最多走 `MaxTilesPerSubTurn`(2) 格，中转点若落在本步的**中间格**上、落点就不是它 ⇒ **永远弹不掉** ⇒ `Waypoints` 里留下一个**已经在身后**的点。偏偏 `RunMissionStep` **每个小回合都无条件 `RerouteToGoal()`**，而它是拿 `Waypoints` 重建路径的 ⇒ 重建出的路是"**先回头去那个中转点 → 再去目标**" ⇒ 兵转身走回去、可能又跨过它、落点仍不是它 ⇒ **无限往返**。
+  - **修**：判据从"落点"改为"**本步经过的格**"，按队头顺序弹（一步可跨过多个）；**起点也算**——兵可能已经站在中转点上，此时 `RebuildPathThrough` 会跳过它（`WP == From` 不产生段），永远不"经过"。
+  - **不变式仍守住**：中转点是路径上的顺序点，"本步经过它" = "已经过它"，故从队头顺序弹不会误删还没走到的后续点。
+- **两个缺陷的指纹特征（以后可直接分流，不必再各查一遍）**：
+
+  | | 反复横跳 | 到站卡死 |
+  |---|---|---|
+  | `hash=` | 不变 | 不变 |
+  | `mis=`（任务通道） | **在变**（每步都在重规划） | **也不变**（彻底冻结） |
+  | 棋谱 | `起于(x) 段长=2 止于格(x)` + 扣机动 | 无移动记录，只刷 `取执行位置失败` |
+
+- **对"放大器"的观察（未改，待用户拍板）**：`RunMissionStep` 第 ① 步**每小回合无条件重路由**。中转点弹对之后它不再致命（只是每步重算，浪费但自愈），但正是它把"一个没弹掉的中转点"立刻放大成无限往返。要不要加"路径仍有效就不重算"的守卫，属设计取舍。
+- **⚠ 越界报备 → 已转正**：`Entity/MissionRule.h` / `.cpp` 原先不在本契约 §1 清单（§2 写"其余 `Entity/*` 归实体模块"）。本轮因修缺陷 A 动了它，**经用户同意后已补入 §1**（理由：它只服务 `HexSoldier` 的任务，属军队模块故障面）。
+- 文档同步：本契约 §1 归属表新增 `Entity/MissionRule*` 行 + 修订"所有权再声明"；§1 首部"最后更新"日期同步。
+- 自检：改的文件——`Entity/MissionRule.cpp`（本次补入 §1）、`Entity/HexSoldier.cpp`（§1）；lint 均 **0 错误 0 警告**（本轮只动 `.cpp`，无 UObject 头改动，故没有过期 `.generated.h` 噪音）。**待用户 build 验证**。
+- **复盘（我自己的错，写下来以免重蹈）**：第一次只看了 09:24 那次的冻结指纹 + `取执行位置失败` 就下了结论，把 **09:22 的横跳**（净位移 0 同样会让指纹不变）误归给了到站缺陷，答偏了一次。教训：**同一份 log 里含多次运行，"症状相似"不等于"同一个根因"；下结论前要横向核对全部运行，而不是挑一次自洽的证据链。**

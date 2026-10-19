@@ -4,7 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
-#include "SubSystem/DiplomacySubsystem.h"
+#include "DiplomacySubsystem.h"
 #include "StrategyToastLayer.generated.h"
 
 class UVerticalBox;
@@ -67,6 +67,12 @@ protected:
 
 	UPROPERTY(EditAnywhere, Category="UI|Toasts")
 	TSubclassOf<UStrategyToast> ToastWidgetClass;
+
+	/** 只弹"发给玩家、需要玩家决策"的结盟请求（带接受/拒绝按钮）。
+	 *  默认开：其余外交消息（我方发出 / 被接受 / 未达成 / 关系变化，以及 AI 之间的互相宣战结盟）
+	 *  交给消息中心按频道播报即可，否则每个外交动作都在右下角飘一条，刷屏且大多不可操作。 */
+	UPROPERTY(EditAnywhere, Category="UI|Toasts")
+	bool bOnlyShowIncomingProposals = true;
 
 	UPROPERTY(EditAnywhere, Category="UI|Toasts")
 	int32 MaxVisibleToasts = 3;            // 同屏最多显示的 toast 数

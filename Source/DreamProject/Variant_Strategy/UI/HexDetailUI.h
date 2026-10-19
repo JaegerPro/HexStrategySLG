@@ -10,6 +10,7 @@
 class UVerticalBox;
 class UTextBlock;
 class AHexEntity;   // 前向声明：头里只用指针，避免引入 Entity 模块完整依赖
+class AHexCity;
 
 /**
  * 详情面板基类：所有"选中 entity 弹出的详情 UI"都继承它（城池/士兵/建筑/资源）。
@@ -48,4 +49,38 @@ protected:
 	FText CachedLevel;
 	FText CachedDesc;
 	bool bHasEntity = false;
+
+	// —— 城池详情：文明6 式人口/经济区块 ——
+	// 通用头部（名字/阵营/等级/简述）之外，城池再多一段：人口数 → 人口增长条 → 粮金产出 → 耕地/守军。
+	// 人口增长条用 UProgressBar 动态生成，蓝图同样不需要摆任何控件。
+
+	/** 是否为城池追加人口/经济区块（选中城池时由 BuildHeader 调用）。 */
+	void BuildCitySection(UVerticalBox* Parent, const AHexCity* City);
+
+	/** 人口增长条颜色：按"净粮"分三档（长人 / 停滞 / 缺粮），语义同 HUD 上那条条。 */
+	FLinearColor ResolveGrowthBarColor(int32 NetFood) const;
+
+	/** 增长中（净粮>0）的条形色：文明6 的绿条。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "UI|City")
+	FLinearColor GrowthBarColor = FLinearColor(0.35f, 0.85f, 0.30f);
+
+	/** 停滞（净粮=0）的条形色。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "UI|City")
+	FLinearColor StallBarColor = FLinearColor(0.95f, 0.80f, 0.20f);
+
+	/** 缺粮（净粮<0，人口要掉）的条形色。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "UI|City")
+	FLinearColor StarveBarColor = FLinearColor(0.90f, 0.20f, 0.15f);
+
+	/** 正收益文字色（粮/金为正）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "UI|City")
+	FLinearColor PositiveYieldColor = FLinearColor(0.45f, 0.90f, 0.40f);
+
+	/** 负收益文字色（粮为负 = 在吃库存）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "UI|City")
+	FLinearColor NegativeYieldColor = FLinearColor(0.95f, 0.35f, 0.30f);
+
+	/** 人口大字的颜色（文明6 里人口是城市条上最醒目的数字）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "UI|City")
+	FLinearColor PopulationTextColor = FLinearColor(1.f, 0.96f, 0.80f);
 };

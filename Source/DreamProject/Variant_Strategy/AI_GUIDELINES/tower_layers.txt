@@ -1,0 +1,76 @@
+# TOWER LAYERS - "who lives on which floor" (bottom = 1, top = 6)
+#
+# RULE (the only rule): a file may only include files on its OWN floor or LOWER.
+#   An include that points UP is a "tower breach" and must be either fixed or
+#   explicitly accepted by the owner. Machine check: Saved\runcmd\dep_survey.ps1 section 9.
+#
+# Format:
+#   DEFAULT <layer> <path prefix relative to Variant_Strategy>   (longest prefix wins)
+#   <layer> <file name>                                          (explicit override, wins over DEFAULT)
+#
+# Floors:
+#   1 map_data        : hex grid, terrain, coords, math, log channel   (pure data + pure functions)
+#   2 entity          : entity state + rules (health, troops, mission) (no knowledge of systems)
+#   3 world_system    : turn clock, registry/pathing, diplomacy, build, combat resolve
+#   4 intent_command  : orders, replay/record channels, AI decision
+#   5 presentation    : visuals, highlight, selection/interaction, HUD, widgets
+#   6 entry_glue      : GameMode / PlayerController / Pawn / blueprint node library
+
+DEFAULT 1 Core
+DEFAULT 1 FunctionLibrary
+DEFAULT 2 Entity
+DEFAULT 3 SubSystem
+DEFAULT 4 SubSystem/EnemyAI
+DEFAULT 5 UI
+# files directly under Variant_Strategy (module root) default to floor 6
+
+# ---- explicit exceptions (things whose floor is not their folder) ----
+1 HexAction.h                       # pure data struct (EHexActionType / FHexAction)
+4 HexCommand.h
+4 HexCommand.cpp
+4 HexCommandOrder.h
+4 HexCommandOrder.cpp
+4 HexCommandAbortMission.h
+4 HexCommandAbortMission.cpp
+4 HexCommandIssueUnit.h
+4 HexCommandIssueUnit.cpp
+4 HexCommandConscript.h
+4 HexCommandConscript.cpp
+4 HexCommandBuild.h
+4 HexCommandBuild.cpp
+4 HexCommandDiplomacy.h
+4 HexCommandDiplomacy.cpp
+4 HexCommandIO.h
+4 HexCommandIO.cpp
+4 HexCommandRecorderSubsystem.h
+4 HexCommandRecorderSubsystem.cpp
+4 HexCommandPlayerSubsystem.h
+4 HexCommandPlayerSubsystem.cpp
+4 HexCommandLegacyRead.h
+4 HexCommandLegacyRead.cpp
+4 HexCommandSetPolicy.h
+4 HexCommandSetPolicy.cpp
+4 HexCommandOccupyRegion.h
+4 HexCommandOccupyRegion.cpp
+4 HexActionLogSubsystem.h
+4 HexActionLogSubsystem.cpp
+4 HexOperationLog.h
+4 HexOperationLog.cpp
+5 TroopVisualComponent.h
+5 TroopVisualComponent.cpp
+5 SelectionSubsystem.h
+5 SelectionSubsystem.cpp
+5 InteractionSubsystem.h
+5 InteractionSubsystem.cpp
+5 HighlightSubsystem.h
+5 HighlightSubsystem.cpp
+5 UIManagerSubsystem.h
+5 UIManagerSubsystem.cpp
+6 StrategyGameMode.h
+6 StrategyGameMode.cpp
+6 StrategyPlayerController.h
+6 StrategyPlayerController.cpp
+6 StrategyPawn.h
+6 StrategyPawn.cpp
+6 GameGlobalLibrary.h
+6 GameGlobalLibrary.cpp

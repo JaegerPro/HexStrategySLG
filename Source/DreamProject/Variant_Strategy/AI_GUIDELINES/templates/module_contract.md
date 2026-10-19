@@ -33,5 +33,8 @@
 - [ ] <如：需要 HexMapSubsystem 增加 BatchIsCellFree，待用户协调>
 - [ ] <...>
 
+## 自检（收尾必做）
+- 跑验收门并把判决行原样贴进汇报：`Saved\runcmd\accept.ps1 -Full -Feed`（新模块/大改动）；行为有变 → 先看门变红、再由用户决定是否重存基线。判据与纪律见 `AGENTS.md` §8。
+
 ## 变更记录
 - <YYYY-MM-DD> 新建契约。

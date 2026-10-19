@@ -1,54 +1,59 @@
-// EnemyAIQueries.h - 敌方 AI 的共享查询/原子操作（free function，不挂任何 struct）
-//
-// 这些是无状态(或只读)的编排函数：读 FEnemyAITurn 的世界/配置，必要时写 T.Ledger。
-// 它们不属于"情境"本身，也不属于"总指挥"子系统——是 action 之间复用的工具，故独立成命名空间。
+// EnemyAIQueries.h - 敌方 AI 共享查询：只读收 const，改世界的收非 const；第一个参数是"问谁拿世界"
+
+// 这儿只放"真有 ≥2 个消费者"的东西（只数到 1 个消费者的函数搬进那个 action）。
+// ⚠ 方向（未做完）：真正只读的小工具（如 IsHuntableEnemy）最终该进 FunctionLibrary。
 
 #pragma once
 
 #include "CoreMinimal.h"
-#include "EnemyAIAction.h"   // FEnemyAITurn
 
 class AHexCity;
 class AHexSoldier;
+class UEnemyAISubsystem;
 
 namespace EnemyAI
 {
 	// 自适应出兵阈值：AttackLine>0 用固定值；否则随峰值兵力缩放（下限 MinReserve）
-	int32 GetEffectiveAttackLine(const FEnemyAITurn& T);
+	int32 GetEffectiveAttackLine(const UEnemyAISubsystem* Owner);
 
-	// 候选=玩家城+中立城(按 bAttackNeutral)，过滤掉与任意敌城六边形距离>SupplyRange 的，取守军最少者；无则 nullptr
-	AHexCity* FindWeakestReachableCity(const FEnemyAITurn& T);
+	// 候选 = 敌对城（含中立按 bAttackNeutral），按 守军 + 距本方国土格数×权重 取最小；⚠ 别加硬半径（角落残敌成免疫区）
+	AHexCity* FindWeakestReachableCity(const UEnemyAISubsystem* Owner);
+
+	// 判据：活着 + 不在撤退 + 不是正在进城（只有这一份实现，别在多处再写一遍）
+	bool IsHuntableEnemy(const AHexSoldier* S);
+
+	// 场上所有敌兵（按外交判定"敌对"）
+	void CollectHostileSoldiers(const UEnemyAISubsystem* Owner, TArray<AHexSoldier*>& Out);
+
+	// 场上所有敌对城池（bIncludeNeutral 决定中立城算不算）
+	void CollectHostileCities(const UEnemyAISubsystem* Owner, TArray<AHexCity*>& Out, bool bIncludeNeutral);
 
 	// Target 城 Range 内最近的非敌方(玩家/中立)存活军队；无则 nullptr
-	AHexSoldier* FindHostileArmyNear(const FEnemyAITurn& T, const AHexCity* Target, int32 Range);
+	AHexSoldier* FindHostileArmyNear(const UEnemyAISubsystem* Owner, const AHexCity* Target, int32 Range);
 
-	// 空闲敌兵数（任务=Idle 且本回合未指挥过）
-	int32 CountIdleSoldiers(const FEnemyAITurn& T);
+	// 空闲敌兵数（任务=Idle 且本回合未指挥过）。
+	// 要读"本回合已指挥过谁"（记在子系统上）—— 这是唯一带本回合状态的查询，就不假装它是纯世界查询。
+	int32 CountIdleSoldiers(const UEnemyAISubsystem* Owner);
 
 	// 溢出敌城数（守军 >= 自适应阈值）
-	int32 CountOverflowCities(const FEnemyAITurn& T);
+	int32 CountOverflowCities(const UEnemyAISubsystem* Owner);
 
-	// 未达阈值敌城数（需要发展：造/征）
-	int32 CountBelowThresholdCities(const FEnemyAITurn& T);
-
-	// 造经济建筑（断粮改 Farm，否则 Cfg.DevelopBuildingType）；成功写 Ledger.BuiltCities + 扣书，返回 true
-	bool TryBuild(FEnemyAITurn& T);
-
-	// 给离前线最近且未达阈值的敌城征兵至阈值；成功扣书，返回 true
-	bool TryConscript(FEnemyAITurn& T);
-
-	// 取得一支作战单位：优先指挥空闲敌兵，否则从敌城出兵。
-	// bEmergency=true 时（回防被围城）允许从"低于阈值"的敌城抽兵增援（保留 EmergencyReserveFraction 底线，
-	// 且不低于 EmergencyMinKeep），并优先从离 EmergencyNear 最近的敌城出兵（就近防守）；被围城自身不抽。
-	// 平时(bEmergency=false)只允许溢出/满编压线城出击。成功写 Ledger + 扣 1 书；无单位可取返回 nullptr。
-	AHexSoldier* AcquireCombatUnit(FEnemyAITurn& T, bool bEmergency = false, const AHexCity* EmergencyNear = nullptr);
-
-	// 紧急增援可用：自身有兵可抽(超出紧急底线且 >= MinLaunchForce)的敌城数；Exclude 通常传被围城自身。
-	int32 CountDraftableCities(const FEnemyAITurn& T, const AHexCity* Exclude = nullptr);
-
-	// 在我方城池 Range 内最近的敌兵（玩家/中立，存活）；无则 nullptr。供攻军/支援找目标。
-	AHexSoldier* FindHostileArmyNearOurCities(const FEnemyAITurn& T, int32 Range);
+	// 取一支作战单位：先指挥空闲敌兵，否则从城出兵（扣 1 书）；bEmergency 时允许从低于阈值的城抽兵（被围城不抽）
+	AHexSoldier* AcquireCombatUnit(UEnemyAISubsystem* Owner, bool bEmergency = false, const AHexCity* EmergencyNear = nullptr);
 
 	// 我方城池中，Range 内出现敌兵且守军最薄弱（最需救援）的一座；无威胁返回 nullptr。供支援选目标。
-	AHexCity* FindThreatenedOwnCity(const FEnemyAITurn& T, int32 Range);
+	AHexCity* FindThreatenedOwnCity(const UEnemyAISubsystem* Owner, int32 Range);
+
+	// 人力预算：允许在役 = 总人力×上限（抽丁 = 少一个劳动力，只看军事缺口会把城抽成空壳）
+
+	// ⚠ 上限 <= 0 视为"不设限"（返回 MAX_int32）：算术前必须先用 IsManpowerLimited 判，别直接相加（会溢出）。
+
+	// 从军率上限是否生效（BaseParams.MaxConscriptionRatio > 0）。
+	bool IsManpowerLimited(const UEnemyAISubsystem* Owner);
+
+	// 单城按人力上限还能再征多少兵（= 总人力×上限 − 在役兵，下限 0）。未启用返回 MAX_int32。
+	int32 ExtraConscriptableByManpower(const UEnemyAISubsystem* Owner, const AHexCity* City);
+
+	// 全阵营人力可支撑的总兵力上限（Σ各城 总人力×上限）。未启用返回 MAX_int32。
+	int32 GetManpowerTroopCap(const UEnemyAISubsystem* Owner);
 }

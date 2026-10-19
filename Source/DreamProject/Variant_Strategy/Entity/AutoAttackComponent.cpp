@@ -4,6 +4,7 @@
 #include "HexSoldier.h"          // AHexSoldier::IsDead（选目标时跳过已死亡/正在播死亡动画的尸体，避免建筑攻击尸体）
 #include "HexMapSubsystem.h"
 #include "TurnSubsystem.h"
+#include "HexActionLogSubsystem.h" // 攻击进谱
 #include "DrawDebugHelpers.h"
 
 UAutoAttackComponent::UAutoAttackComponent()
@@ -47,6 +48,11 @@ void UAutoAttackComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void UAutoAttackComponent::OnSubTurnTick(int32 SubTurnIndex)
 {
+	// 驱动标注：自动攻击由【小回合广播】驱动——既不是蓝图决策、也不是 AI 决策，
+	// 谱上能直接把这一类动作和另外两类区分开。
+	UHexActionLogSubsystem* LogSys = GetWorld() ? GetWorld()->GetSubsystem<UHexActionLogSubsystem>() : nullptr;
+	FScopedActionDriver Scope(LogSys, TEXT("小回合广播:自动攻击"));
+
 	TryAttack();
 }
 
@@ -64,7 +70,7 @@ void UAutoAttackComponent::TryAttack()
 	}
 
 	// 池中停用实体（已回收进对象池）不自动攻击，避免误击隐藏的复用兵。
-	if (Owner->bInPool)
+	if (Owner->IsInPool())
 	{
 		return;
 	}
@@ -75,26 +81,21 @@ void UAutoAttackComponent::TryAttack()
 		return;
 	}
 
-	const TArray<AHexSoldier*>& Hostiles = MapSub->FindHostileSoldiersInRange(Owner->GetHexCoord(), Owner->Info.OwnerFaction, AttackRange);
-	if (Hostiles.Num() == 0)
-	{
-		return;
-	}
-
-	// 跳过已死亡（正在播死亡动画/已覆灭）的目标：建筑不应继续攻击尸体，否则每小回合都对尸体
-	// TakeDamageAmount，反复触发死亡表现。只取范围内最近的、还活着的敌人。
-	AHexEntity* Target = nullptr;
-	for (AHexSoldier* Candidate : Hostiles)
-	{
-		if (Candidate && !Candidate->IsDead())
-		{
-			Target = Candidate;
-			break;
-		}
-	}
+	// 选目标：射程内的敌方士兵，**取 [0]** 即最近可打目标
+	//（查询已按距离升序、已排除已被击败者 —— 判据在 HexMapSubsystem::FindHostileSoldiersInRange 内部，一处）。
+	// 2026-09-18：这里原本自己写了一遍"遍历取第一个活着的"，现已并回唯一查询。
+	const TArray<AHexSoldier*> Hostiles =
+		MapSub->FindHostileSoldiersInRange(Owner->GetHexCoord(), Owner->Info.OwnerFaction, AttackRange);
+	AHexEntity* Target = (Hostiles.Num() > 0) ? Cast<AHexEntity>(Hostiles[0]) : nullptr;
 	if (!Target)
 	{
 		return;
+	}
+	// 攻击进谱：塔/建筑的自动攻击也是"发生了什么"，不能只在受击一方留痕。
+	if (UHexActionLogSubsystem* LogSys = GetWorld() ? GetWorld()->GetSubsystem<UHexActionLogSubsystem>() : nullptr)
+	{
+		LogSys->AppendEvent(EHexActionType::Attack, Owner, Owner->GetHexCoord(), Target,
+			FString::Printf(TEXT("自动攻击 伤害=%d"), AttackDamage));
 	}
 	Target->TakeDamageAmount(static_cast<float>(AttackDamage), Owner);
 	OnAutoAttackFired.Broadcast(Target);

@@ -5,7 +5,7 @@
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
 #include "GameFramework/Actor.h"
-#include "SubSystem/DiplomacySubsystem.h"   // 保留：避免牵连其它通过本文件间接用到外交类型的代码
+#include "DiplomacySubsystem.h"   // 保留：避免牵连其它通过本文件间接用到外交类型的代码
 #include "StrategyUI.generated.h"
 
 /**

@@ -1,8 +1,9 @@
 // EnemyAIQueries.cpp - 敌方 AI 共享查询/原子操作的实现
 
 #include "EnemyAIQueries.h"
+#include "EnemyAISubsystem.h"   // Owner->（AI 自己的状态都问拥有者）
 #include "HexMapSubsystem.h"   // 按阵营枚举城/兵
-#include "HexCity.h"           // AHexCity*（GetTroops / IssueUnit / OrderConscript / GetResource / BuildBuilding）
+#include "HexCity.h"           // AHexCity*（守军/人口/征兵/出兵）
 #include "HexSoldier.h"        // AHexSoldier*（IsDead / GetHexCoord）
 #include "HexBuilding.h"       // AHexBuilding* + EBuildingType + EHexContentType
 #include "BuildingSubsystem.h" // GetCanBuildTilesInRange
@@ -13,13 +14,11 @@
 namespace EnemyAI
 {
 
-// 收集与我方敌对的全部阵营的军队/城池。
-// 关键修复：原代码把"敌人"硬编码为 Player/Neutral，导致多 AI 互斗时根本不把"其它 AI 阵营"当敌人——
-// 被其它 AI 攻击时 FindThreatenedOwnCity 返回 null、不派兵防守，也不主动进攻其它 AI 的城。
-// 改用 UDiplomacySubsystem::IsHostileFaction 统一判定（群雄混战：所有非中立、非同阵营皆敌对）。
-static void CollectHostileSoldiers(const FEnemyAITurn& T, TArray<AHexSoldier*>& Out)
+// 收集与我方敌对的全部阵营的军队/城池：走 UDiplomacySubsystem::IsHostileFaction 统一判定
+// （原代码把"敌人"硬编码成 Player/Neutral ⇒ 多 AI 互斗时被别的 AI 打也不防守、不还手）。
+void CollectHostileSoldiers(const UEnemyAISubsystem* Owner, TArray<AHexSoldier*>& Out)
 {
-	UHexMapSubsystem* Map = T.World.Map;
+	UHexMapSubsystem* Map = Owner->GetMap();
 	if (!Map)
 	{
 		return;
@@ -29,12 +28,12 @@ static void CollectHostileSoldiers(const FEnemyAITurn& T, TArray<AHexSoldier*>& 
 	for (int32 i = 0; i < static_cast<int32>(EHexFaction::MAX); ++i)
 	{
 		const EHexFaction F = static_cast<EHexFaction>(i);
-		if (F == EHexFaction::None || F == T.World.SelfFaction)
+		if (F == EHexFaction::None || F == Owner->GetFaction())
 		{
 			continue;
 		}
 		// 军队判定沿用原意：中立军队也算敌（原代码无条件包含 Neutral）。
-		if (F != EHexFaction::Neutral && !(Dip && Dip->IsHostileFaction(T.World.SelfFaction, F)))
+		if (F != EHexFaction::Neutral && !(Dip && Dip->IsHostileFaction(Owner->GetFaction(), F)))
 		{
 			continue;
 		}
@@ -43,9 +42,9 @@ static void CollectHostileSoldiers(const FEnemyAITurn& T, TArray<AHexSoldier*>& 
 }
 
 // bIncludeNeutral：攻城目标是否把中立城算敌（原逻辑按 bAttackNeutral 决定）；防守/猎军不传此开关（中立军队恒为敌）。
-static void CollectHostileCities(const FEnemyAITurn& T, TArray<AHexCity*>& Out, bool bIncludeNeutral)
+void CollectHostileCities(const UEnemyAISubsystem* Owner, TArray<AHexCity*>& Out, bool bIncludeNeutral)
 {
-	UHexMapSubsystem* Map = T.World.Map;
+	UHexMapSubsystem* Map = Owner->GetMap();
 	if (!Map)
 	{
 		return;
@@ -54,7 +53,7 @@ static void CollectHostileCities(const FEnemyAITurn& T, TArray<AHexCity*>& Out, 
 	for (int32 i = 0; i < static_cast<int32>(EHexFaction::MAX); ++i)
 	{
 		const EHexFaction F = static_cast<EHexFaction>(i);
-		if (F == EHexFaction::None || F == T.World.SelfFaction)
+		if (F == EHexFaction::None || F == Owner->GetFaction())
 		{
 			continue;
 		}
@@ -66,121 +65,189 @@ static void CollectHostileCities(const FEnemyAITurn& T, TArray<AHexCity*>& Out, 
 			}
 			continue;
 		}
-		if (Dip && Dip->IsHostileFaction(T.World.SelfFaction, F))
+		if (Dip && Dip->IsHostileFaction(Owner->GetFaction(), F))
 		{
 			Out.Append(Map->GetCitiesOfFaction(F));
 		}
 	}
 }
 
-int32 GetEffectiveAttackLine(const FEnemyAITurn& T)
-{
-	int32 Line;
-	if (T.Cfg.AttackLine > 0)
-	{
-		Line = T.Cfg.AttackLine; // 固定阈值
-	}
-	else
-	{
-		// 自适应：随敌方巅峰兵力缩放，且有下限保护（防 T1 梭哈全军）。
-		// 不按 MaxTroops 比例——MaxTroops 只是容量上限(蓝图填 100000)，远大于实际兵力，
-		// 按它算会得出永远达不了的阈值（之前 70000 的蠢 bug 就是这来的）。
-		const int32 Scaled = FMath::FloorToInt(static_cast<float>(T.World.PeakGarrison) * T.Cfg.ReserveFraction);
-		Line = FMath::Max(T.Cfg.MinReserve, Scaled);
-	}
+// —— 人力预算（2026-09-29：人口=兵源后新增，语义见头文件）——
 
-	// 封顶到敌城最大容量：PeakGarrison 单调只增，可能把阈值顶过城池硬上限(如200)，
-	// 导致没有任何城能"溢出"→ 永不进攻、敌人卡死。故阈值不超过实际可达的最大守军。
-	if (T.World.Map)
+bool IsManpowerLimited(const UEnemyAISubsystem* Owner)
+{
+	return Owner->BaseParams.MaxConscriptionRatio > 0.f;
+}
+
+int32 ExtraConscriptableByManpower(const UEnemyAISubsystem* Owner, const AHexCity* City)
+{
+	if (!IsManpowerLimited(Owner) || !City)
 	{
+		return MAX_int32;
+	}
+	// 统一折算成"人"：总人力 = 在民人口 + 在役兵×每兵人口；用 总人力×上限 当在役上限（别抽空城）
+	const int32 TroopsPerCitizen = FMath::Max(1, City->TroopsPerCitizen);
+	const int32 InServicePeople = City->GetTroops() * TroopsPerCitizen;
+	const int32 TotalPeople = City->GetPopulation() + InServicePeople;
+	const int32 AllowedPeople = FMath::FloorToInt(static_cast<float>(TotalPeople) * Owner->BaseParams.MaxConscriptionRatio);
+	const int32 AllowedTroops = AllowedPeople / TroopsPerCitizen;
+	return FMath::Max(0, AllowedTroops - City->GetTroops());
+}
+
+int32 GetManpowerTroopCap(const UEnemyAISubsystem* Owner)
+{
+	if (!IsManpowerLimited(Owner) || !Owner->GetMap())
+	{
+		return MAX_int32;
+	}
+	int32 Cap = 0;
+	for (AHexCity* C : Owner->GetMap()->GetCitiesOfFaction(Owner->GetFaction()))
+	{
+		if (C)
+		{
+			// 同 ExtraConscriptableByManpower 的量纲：先折算成"人"，再折回"兵"。
+			const int32 TroopsPerCitizen = FMath::Max(1, C->TroopsPerCitizen);
+			const int32 TotalPeople = C->GetPopulation() + C->GetTroops() * TroopsPerCitizen;
+			const int32 AllowedPeople = FMath::FloorToInt(static_cast<float>(TotalPeople) * Owner->BaseParams.MaxConscriptionRatio);
+			Cap += AllowedPeople / TroopsPerCitizen;
+		}
+	}
+	return Cap;
+}
+
+	// 我方城池的容量上限（MaxTroops<=0 = 无上限，不计入）。阈值封顶用。
+	static int32 MaxCityTroopCapacity(const UEnemyAISubsystem* Owner)
+	{
+		if (!Owner->GetMap())
+		{
+			return 0;
+		}
 		int32 MaxCap = 0;
-		for (AHexCity* C : T.World.Map->GetCitiesOfFaction(T.World.SelfFaction))
+		for (AHexCity* C : Owner->GetMap()->GetCitiesOfFaction(Owner->GetFaction()))
 		{
 			if (C && C->MaxTroops > 0)
 			{
 				MaxCap = FMath::Max(MaxCap, C->MaxTroops);
 			}
 		}
-		if (MaxCap > 0)
-		{
-			Line = FMath::Min(Line, MaxCap);
-		}
+		return MaxCap;
+	}
+
+int32 GetEffectiveAttackLine(const UEnemyAISubsystem* Owner)
+{
+	int32 Line;
+	if (Owner->BaseParams.AttackLine > 0)
+	{
+		Line = Owner->BaseParams.AttackLine; // 固定阈值
+	}
+	else
+	{
+		// 自适应：随巅峰兵力缩放 + 下限保护（防 T1 梭哈）；⚠ 不能按 MaxTroops 比例算（那是虚高容量）
+		const int32 Scaled = FMath::FloorToInt(static_cast<float>(Owner->GetPeakGarrison(Owner->GetFaction())) * Owner->GetReserveFraction(Owner->GetFaction()));
+		Line = FMath::Max(Owner->GetMinReserve(Owner->GetFaction()), Scaled);
+	}
+
+	// 封顶到敌城最大容量：PeakGarrison 单调只增，可能把阈值顶过城池硬上限(如200)，
+	// 导致没有任何城能"溢出"→ 永不进攻、敌人卡死。故阈值不超过实际可达的最大守军。
+	if (const int32 MaxCap = MaxCityTroopCapacity(Owner); MaxCap > 0)
+	{
+		Line = FMath::Min(Line, MaxCap);
+	}
+
+	// 阈值不能超过人力能支撑的兵力，否则永远够不着 ⇒ 反复征兵被拒；未启用从军率时本步不生效
+	if (const int32 ManpowerCap = GetManpowerTroopCap(Owner); ManpowerCap != MAX_int32)
+	{
+		Line = FMath::Min(Line, ManpowerCap);
 	}
 	return Line;
 }
 
-AHexCity* FindWeakestReachableCity(const FEnemyAITurn& T)
-{
-	UHexMapSubsystem* Map = T.World.Map;
-	if (!Map)
+	// 目标城距"我方国土"的最近距离（到任一己方城；我方已无城 → 0，退化成只看守军）。
+	static int32 DistanceToOwnTerritory(const TArray<AHexCity*>& OwnCities, const AHexCity* Target)
 	{
-		return nullptr;
+		int32 Dist = MAX_int32;
+		for (AHexCity* EC : OwnCities)
+		{
+			if (EC)
+			{
+				Dist = FMath::Min(Dist, UHexMathLibrary::HexDistance(EC->GetHexCoord(), Target->GetHexCoord()));
+			}
+		}
+		return (Dist == MAX_int32) ? 0 : Dist;
 	}
 
-	TArray<AHexCity*> EnemyCities = Map->GetCitiesOfFaction(T.World.SelfFaction);
-
-	// 候选 = 所有与我方敌对的城池（含其它 AI 阵营；中立按 bAttackNeutral）
-	TArray<AHexCity*> Candidates;
-	CollectHostileCities(T, Candidates, T.Cfg.bAttackNeutral);
-
+// 候选中按"近 + 弱"取最小：打分 = 守军 + 距本方国土格数 × TargetDistanceWeight。
+// ★契约：不许加"距离 > 半径就不看"的硬筛子（角落残敌会成免疫区、AI 永久停攻）；远只折算成代价。
+static AHexCity* PickCheapestTarget(const UEnemyAISubsystem* Owner, const TArray<AHexCity*>& Candidates,
+	const TArray<AHexCity*>& OwnCities)
+{
+	// 兼容旋钮：SupplyRange > 0 时恢复旧的硬筛子（对照实验 / 老手难度用）
+	const int32 SupplyRange = Owner->GetSupplyRange(Owner->GetFaction());
 	AHexCity* Best = nullptr;
-	int32 BestTroops = MAX_int32;
+	int32 BestScore = MAX_int32;
 	for (AHexCity* Cand : Candidates)
 	{
 		if (!Cand)
 		{
 			continue;
 		}
-		// 兵站过滤：与任意敌城六边形距离 <= SupplyRange 才可达（远城补给线过长，不打）
-		bool bReachable = false;
-		for (AHexCity* EC : EnemyCities)
-		{
-			if (!EC)
-			{
-				continue;
-			}
-			if (UHexMathLibrary::HexDistance(EC->GetHexCoord(), Cand->GetHexCoord()) <= T.Cfg.SupplyRange)
-			{
-				bReachable = true;
-				break;
-			}
-		}
-		if (!bReachable)
+		const int32 Dist = DistanceToOwnTerritory(OwnCities, Cand);
+		if (SupplyRange > 0 && Dist > SupplyRange)
 		{
 			continue;
 		}
-		const int32 Tr = Cand->GetTroops();
-		if (Tr < BestTroops)
+		const int32 Score = Cand->GetTroops() + Dist * Owner->BaseParams.TargetDistanceWeight;
+		if (Score < BestScore)
 		{
-			BestTroops = Tr;
+			BestScore = Score;
 			Best = Cand;
 		}
 	}
 	return Best;
 }
 
-AHexSoldier* FindHostileArmyNear(const FEnemyAITurn& T, const AHexCity* Target, int32 Range)
+AHexCity* FindWeakestReachableCity(const UEnemyAISubsystem* Owner)
 {
-	if (!Target || Range < 0 || !T.World.Map)
+	UHexMapSubsystem* Map = Owner->GetMap();
+	if (!Map)
+	{
+		return nullptr;
+	}
+
+	const TArray<AHexCity*> OwnCities = Map->GetCitiesOfFaction(Owner->GetFaction());
+
+	// 候选 = 所有与我方敌对的城池（含其它 AI 阵营；中立按 bAttackNeutral）
+	TArray<AHexCity*> Candidates;
+	CollectHostileCities(Owner, Candidates, Owner->BaseParams.bAttackNeutral);
+
+	return PickCheapestTarget(Owner, Candidates, OwnCities);
+}
+
+bool IsHuntableEnemy(const AHexSoldier* S)
+{
+	// 判据：活着 + 不在撤退 + 不是正在进城（排除后两类是防无限追击 / 追已脱离战场的兵）
+	return S && !S->IsDead()
+		&& !S->ShouldRetreat()
+		&& S->CurrentMission.Type != EHexMissionType::EnterCity;
+}
+
+AHexSoldier* FindHostileArmyNear(const UEnemyAISubsystem* Owner, const AHexCity* Target, int32 Range)
+{
+	if (!Target || Range < 0 || !Owner->GetMap())
 	{
 		return nullptr;
 	}
 
 	// 只认与我方敌对阵营（含其它 AI、中立）且存活的军队
 	TArray<AHexSoldier*> Candidates;
-	CollectHostileSoldiers(T, Candidates);
+	CollectHostileSoldiers(Owner, Candidates);
 
 	AHexSoldier* Best = nullptr;
 	int32 BestDist = MAX_int32;
 	const FHexCoord Center = Target->GetHexCoord();
 	for (AHexSoldier* S : Candidates)
 	{
-		if (!S || S->IsDead())
-		{
-			continue;
-		}
-		// 不追逃兵：正在撤退(或已下撤城指令)的敌军让其撤下，避免"一边跑一边追"死循环。
-		if (S->ShouldRetreat() || S->CurrentMission.Type == EHexMissionType::EnterCity)
+		if (!IsHuntableEnemy(S))
 		{
 			continue;
 		}
@@ -194,16 +261,16 @@ AHexSoldier* FindHostileArmyNear(const FEnemyAITurn& T, const AHexCity* Target, 
 	return Best;
 }
 
-int32 CountIdleSoldiers(const FEnemyAITurn& T)
+int32 CountIdleSoldiers(const UEnemyAISubsystem* Owner)
 {
-	if (!T.World.Map)
+	if (!Owner->GetMap())
 	{
 		return 0;
 	}
 	int32 N = 0;
-	for (AHexSoldier* S : T.World.Map->GetSoldiersOfFaction(T.World.SelfFaction))
+	for (AHexSoldier* S : Owner->GetMap()->GetSoldiersOfFaction(Owner->GetFaction()))
 	{
-		if (S && S->CurrentMission.Type == EHexMissionType::Idle && !T.Ledger.CommandedSoldiers.Contains(S))
+		if (S && S->CurrentMission.Type == EHexMissionType::Idle && !Owner->WasSoldierCommandedThisTurn(S))
 		{
 			N++;
 		}
@@ -211,15 +278,15 @@ int32 CountIdleSoldiers(const FEnemyAITurn& T)
 	return N;
 }
 
-int32 CountOverflowCities(const FEnemyAITurn& T)
+int32 CountOverflowCities(const UEnemyAISubsystem* Owner)
 {
-	if (!T.World.Map)
+	if (!Owner->GetMap())
 	{
 		return 0;
 	}
-	const int32 Line = GetEffectiveAttackLine(T);
+	const int32 Line = GetEffectiveAttackLine(Owner);
 	int32 N = 0;
-	for (AHexCity* C : T.World.Map->GetCitiesOfFaction(T.World.SelfFaction))
+	for (AHexCity* C : Owner->GetMap()->GetCitiesOfFaction(Owner->GetFaction()))
 	{
 		if (C && C->GetTroops() >= Line)
 		{
@@ -229,395 +296,200 @@ int32 CountOverflowCities(const FEnemyAITurn& T)
 	return N;
 }
 
-int32 CountBelowThresholdCities(const FEnemyAITurn& T)
+// 按"离 Target 的格数"升序排：紧急回防时让最近的城先出兵。
+static void SortByNearestTo(TArray<AHexCity*>& Cities, const AHexCity* Target)
 {
-	if (!T.World.Map)
+	Cities.Sort([Target](const AHexCity& A, const AHexCity& B)
 	{
-		return 0;
-	}
-	const int32 Line = GetEffectiveAttackLine(T);
-	int32 N = 0;
-	for (AHexCity* C : T.World.Map->GetCitiesOfFaction(T.World.SelfFaction))
-	{
-		// 满员城（已达自身 MaxTroops 上限）即使低于阈值也"无法再发展"，不计入可行数。
-		// 否则会让 Develop::Score 误判为可行 → 执行失败被拉黑 → 整回合卡死。
-		if (!C)
-		{
-			continue;
-		}
-		const int32 Cap = C->MaxTroops > 0 ? C->MaxTroops : MAX_int32; // MaxTroops<=0 表示无上限
-		if (C->GetTroops() < Line && C->GetTroops() < Cap)
-		{
-			N++;
-		}
-	}
-	return N;
+		return UHexMathLibrary::HexDistance(A.GetHexCoord(), Target->GetHexCoord())
+		     < UHexMathLibrary::HexDistance(B.GetHexCoord(), Target->GetHexCoord());
+	});
 }
 
-bool TryBuild(FEnemyAITurn& T)
+// 出兵留守底线 = max(EmergencyMinKeep, 阈值 × 保留比例)；紧急时保留比例更低（老家被围宁可少留）。
+static int32 ComputeKeepFloor(const UEnemyAISubsystem* Owner, int32 Line, bool bEmergency)
 {
-	UHexMapSubsystem* Map = T.World.Map;
-	UBuildingSubsystem* BuildSys = T.World.Build;
-	if (!Map || !BuildSys)
-	{
-		return false;
-	}
-
-	auto EnumName = [](EBuildingType Ty) -> FString
-	{
-		if (const UEnum* E = StaticEnum<EBuildingType>())
-		{
-			return E->GetNameStringByValue(static_cast<int64>(Ty));
-		}
-		return TEXT("?");
-	};
-
-	TArray<AHexCity*> EnemyCities = Map->GetCitiesOfFaction(T.World.SelfFaction);
-	for (AHexCity* C : EnemyCities)
-	{
-		if (!C)
-		{
-			continue;
-		}
-		if (T.Ledger.BuiltCities.Contains(C))
-		{
-			continue; // 本回合该城已造过 1 座，跳过（一回合最多 1 座，避免连造并排）
-		}
-		const int32 Line = GetEffectiveAttackLine(T);
-		if (C->GetTroops() >= Line)
-		{
-			continue; // 只给未达阈值城发展（已就绪的城不造）
-		}
-
-		// 选发展建筑类型（带阵营个性，避免每个阵营千篇一律先造同一种）：
-		//  1) 粮储备偏低（GetFoodPercent<0.34 ≈ 不足10天粮）→ Farm 续粮（生存优先，不随个性）；
-		//  2) 失衡：农场数 < 主建筑数 → 补 Farm 平衡；主建筑数 < 农场数 → 补主建筑；
-		//  3) 平衡（两者相等）→ 按阵营 EconomyBias：偏经济造主建筑(产金→加速征兵)，偏囤粮造 Farm。
-		// 注：MaxDevelopBuildings 是「每类」上限（默认各2），故一城最多 2主建 + 2农场。
-		int32 OwnedPrimary = 0; // DevelopBuildingType 数量
-		int32 OwnedFarm = 0;
-		for (AHexBuilding* B : C->OwnedBuildings)
-		{
-			if (!B) continue;
-			if (B->BuildingType == EBuildingType::Farm) OwnedFarm++;
-			else if (B->BuildingType == T.Cfg.DevelopBuildingType) OwnedPrimary++;
-		}
-		const bool bFoodLow = C->GetFoodPercent() < 0.34f;
-		EBuildingType BuildType;
-		if (bFoodLow)
-		{
-			BuildType = EBuildingType::Farm;
-		}
-		else if (OwnedFarm < OwnedPrimary)
-		{
-			BuildType = EBuildingType::Farm; // 偏市场→补农场主动平衡
-		}
-		else if (OwnedPrimary < OwnedFarm)
-		{
-			BuildType = T.Cfg.DevelopBuildingType; // 偏农场→补主建筑
-		}
-		else // 平衡：阵营个性决定取向
-		{
-			BuildType = (T.World.Personality.EconomyBias >= 0.5f)
-				? T.Cfg.DevelopBuildingType : EBuildingType::Farm;
-		}
-		const FString BuildName = EnumName(BuildType);
-
-		// 选中类型已达本类上限：改选另一类（只要未满），避免城市直接跳过、彻底不动；两类都满才跳过。
-		const int32 ChosenCount = (BuildType == EBuildingType::Farm) ? OwnedFarm : OwnedPrimary;
-		if (ChosenCount >= T.Cfg.MaxDevelopBuildings)
-		{
-			const EBuildingType Other = (BuildType == EBuildingType::Farm)
-				? T.Cfg.DevelopBuildingType : EBuildingType::Farm;
-			const int32 OtherCount = (Other == EBuildingType::Farm) ? OwnedFarm : OwnedPrimary;
-			if (OtherCount < T.Cfg.MaxDevelopBuildings)
-			{
-				BuildType = Other;
-			}
-			else
-			{
-				continue; // 两类都已封顶，本城本回合不再发展
-			}
-		}
-
-		// 找城市范围内的可建空格（GetCanBuildTilesInRange 已按 City 内容类型过滤）
-		TArray<FHexCoord> Tiles = BuildSys->GetCanBuildTilesInRange(EHexContentType::City, C->GetHexCoord());
-		if (Tiles.Num() == 0)
-		{
-			continue; // 无空地可造
-		}
-
-		// 分散选点：先算每格「离已有建筑/城心」的分散分（分越大越外/越散），保留"从城边向外铺开"的意图；
-		// 但最外圈往往有多个并列格，不再恒取同一相对角，而是按本阵营本回合随机流从中随机挑一格，
-		// 让不同阵营/不同建筑落在城市不同方位，打破"每城都往同一个角堆"的机械复制感。
-		TArray<int32> TileScores;
-		TileScores.SetNum(Tiles.Num());
-		int32 MaxSc = -1;
-		for (int32 i = 0; i < Tiles.Num(); ++i)
-		{
-			int32 MinToBuilt = MAX_int32;
-			for (AHexBuilding* B : C->OwnedBuildings)
-			{
-				if (B)
-				{
-					MinToBuilt = FMath::Min(MinToBuilt, UHexMathLibrary::HexDistance(Tiles[i], B->GetHexCoord()));
-				}
-			}
-			const int32 Sc = (MinToBuilt == MAX_int32)
-				? UHexMathLibrary::HexDistance(Tiles[i], C->GetHexCoord())
-				: MinToBuilt;
-			TileScores[i] = Sc;
-			MaxSc = FMath::Max(MaxSc, Sc);
-		}
-		TArray<FHexCoord> Outer;
-		for (int32 i = 0; i < Tiles.Num(); ++i)
-		{
-			if (TileScores[i] >= MaxSc)
-			{
-				Outer.Add(Tiles[i]);
-			}
-		}
-		// 落点去重但确定性：以 阵营 + 本局随机种 + 回合 + 已发展次数 派生稳定散列，
-		// 让不同阵营/不同建筑/不同对局落在城市不同方位（是"性格化的铺开"，不是随机抖动）。
-		int32 Slot = 0;
-		if (Outer.Num() > 0)
-		{
-			uint32 h = static_cast<uint32>(T.World.SelfFaction) * 2654435761u
-			         ^ T.World.WorldSeed
-			         ^ (static_cast<uint32>(T.World.Turn) * 40503u)
-			         ^ (static_cast<uint32>(T.Ledger.DevelopCount) * 2246822519u);
-			h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-			Slot = static_cast<int32>(h % static_cast<uint32>(Outer.Num()));
-		}
-		const FHexCoord Chosen = (Outer.Num() > 0) ? Outer[Slot] : Tiles[0];
-
-		// 落点取分散后的 Chosen；BuildBuilding 内部会再校验成本/合法性，失败返回 false（不动账本）
-		if (C->BuildBuilding(BuildType, Chosen))
-		{
-			T.Ledger.BuiltCities.Add(C); // 标记本回合已造，后续不再对该城造
-			T.Ledger.Books--;
-			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI]   建造：%s 造 %s（%s，剩余书=%d）"),
-				*C->GetName(), *BuildName,
-				(BuildType == EBuildingType::Farm)
-					? TEXT("补Farm(续粮/平衡/取向)")
-					: TEXT("产出加成→加速征兵"),
-				T.Ledger.Books);
-			return true;
-		}
-		// 落到这：造价付不起或校验失败（BuildBuilding 已吞错），换下一座城
-		UE_LOG(LogEnemyAI, Warning, TEXT("[EnemyAI]   建造失败：%s 造 %s 未通过（造价不足或未在 BuildRegistry 为 City 配置）。"), *C->GetName(), *BuildName);
-	}
-	return false;
+	const float Reserve = bEmergency
+		? Owner->GetEmergencyReserveFraction(Owner->GetFaction())
+		: Owner->GetDefenseReserveFraction(Owner->GetFaction());
+	return FMath::Max(Owner->BaseParams.EmergencyMinKeep,
+		FMath::FloorToInt(static_cast<float>(Line) * Reserve));
 }
 
-bool TryConscript(FEnemyAITurn& T)
+// 指挥一个已有的空闲兵（无任务且本回合没指挥过）：占 1 书。没有则 nullptr。
+static AHexSoldier* TakeIdleSoldier(UEnemyAISubsystem* Owner, UHexMapSubsystem* Map)
 {
-	UHexMapSubsystem* Map = T.World.Map;
+	for (AHexSoldier* S : Map->GetSoldiersOfFaction(Owner->GetFaction()))
+	{
+		if (!S || Owner->WasSoldierCommandedThisTurn(S) || S->CurrentMission.Type != EHexMissionType::Idle)
+		{
+			continue; // 本回合已指挥过 / 已有任务的兵不抢
+		}
+		Owner->MarkSoldierCommandedThisTurn(S);
+		Owner->ConsumeBook();
+		return S;
+	}
+	return nullptr;
+}
+
+// 本次出击出哪种兵：按 RangedRatio 补缺口 —— 现有部队里远程占比低于目标就出远程，否则近战。
+// 为什么用"补缺口"而不是掷骰子：确定性（回放/两跑指纹一致），且天然形成"近战在前、远程在后"的混编阵型。
+static EHexSoldierType PickLaunchType(const UEnemyAISubsystem* Owner)
+{
+	const float Ratio = FMath::Clamp(Owner->BaseParams.RangedRatio, 0.f, 1.f);
+	if (Ratio <= 0.f)
+	{
+		return EHexSoldierType::Melee;
+	}
+	if (Ratio >= 1.f)
+	{
+		return EHexSoldierType::Ranged;
+	}
+
+	// 表里没配远程兵 → 指定也没用，直接近战
+	const TSubclassOf<AHexSoldier> RangedClass = AHexSoldier::ClassOfType(EHexSoldierType::Ranged);
+	if (!RangedClass)
+	{
+		return EHexSoldierType::Melee;
+	}
+
+	UHexMapSubsystem* Map = Owner->GetMap();
 	if (!Map)
 	{
-		return false;
+		return EHexSoldierType::Melee;
 	}
-
-	// 前线目标（用于算"离前线最近"）：所有与我方敌对的城（含其它 AI；中立按 bAttackNeutral）
-	TArray<AHexCity*> FrontCities;
-	CollectHostileCities(T, FrontCities, T.Cfg.bAttackNeutral);
-
-	const int32 Line = GetEffectiveAttackLine(T);
-
-	// 收集所有"可发展"敌城：未达阈值 且 未达自身容量上限。
-	// 满员城即使低于阈值（阈值可能因峰值只增而超过城池硬上限）也跳过，
-	// 否则 OrderConscript 撞上限返回 0，会被误判成整次失败 → 卡死。
-	TArray<AHexCity*> Eligible;
-	for (AHexCity* C : Map->GetCitiesOfFaction(T.World.SelfFaction))
+	int32 Ranged = 0, Total = 0;
+	for (const AHexSoldier* S : Map->GetSoldiersOfFaction(Owner->GetFaction()))
 	{
-		if (!C)
+		if (!S)
 		{
 			continue;
 		}
-		const int32 Cap = C->MaxTroops > 0 ? C->MaxTroops : MAX_int32; // MaxTroops<=0 表示无上限
-		if (C->GetTroops() >= Line)
+		++Total;
+		if (S->GetClass() == RangedClass)
 		{
-			continue; // 已就绪，不发展它
+			++Ranged;
 		}
-		if (C->GetTroops() >= Cap)
-		{
-			continue; // 满员，无法再征（撞上限会被拒）
-		}
-		Eligible.Add(C);
 	}
-
-	// 按"离前线最近"排序，前线城优先攒兵
-	Eligible.Sort([&](const AHexCity& A, const AHexCity& B)
-	{
-		auto FrontDist = [&](const AHexCity* C) -> int32
-		{
-			int32 D = MAX_int32;
-			for (const AHexCity* FT : FrontCities)
-			{
-				if (FT)
-				{
-					D = FMath::Min(D, UHexMathLibrary::HexDistance(C->GetHexCoord(), FT->GetHexCoord()));
-				}
-			}
-			return D;
-		};
-		return FrontDist(&A) < FrontDist(&B);
-	});
-
-	// 依次尝试：任一城能征到兵即成功；撞粮不足/被拒则试下一座，不再整次失败。
-	for (AHexCity* C : Eligible)
-	{
-		const int32 Cap = C->MaxTroops > 0 ? C->MaxTroops : MAX_int32;
-		const int32 Need = FMath::Min(Line, Cap) - C->GetTroops(); // 目标封顶到城池容量，避免要超出上限的兵
-		if (Need <= 0)
-		{
-			continue;
-		}
-		const int32 Accepted = C->OrderConscript(Need);
-		if (Accepted > 0)
-		{
-			T.Ledger.Books--;
-			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI]   发展：%s 征兵 +%d（需求=%d，阈值=%d，容量=%d，当前=%d，剩余书=%d）"),
-				*C->GetName(), Accepted, Need, Line, Cap, C->GetTroops(), T.Ledger.Books);
-			return true;
-		}
-		UE_LOG(LogEnemyAI, Warning, TEXT("[EnemyAI]   发展失败：%s 征兵被拒（需求=%d，可能粮不足或本城额度已满）。"), *C->GetName(), Need);
-	}
-	return false;
+	const float Current = (Total > 0) ? static_cast<float>(Ranged) / static_cast<float>(Total) : 0.f;
+	return (Current < Ratio) ? EHexSoldierType::Ranged : EHexSoldierType::Melee;
 }
 
-AHexSoldier* AcquireCombatUnit(FEnemyAITurn& T, bool bEmergency, const AHexCity* EmergencyNear)
+// 从一座城出兵成军：平时只从攒够阈值的城出击（天然溢出优先，满编压线城改抽打击部队），
+// 紧急时允许低于阈值抽兵。该城不满足条件 / 出兵失败 → nullptr（调用方换下一座城）。
+static AHexSoldier* TryLaunchFromCity(UEnemyAISubsystem* Owner, AHexCity* City, int32 Line, int32 Keep,
+	bool bEmergency, const AHexCity* EmergencyNear)
 {
-	UHexMapSubsystem* Map = T.World.Map;
+	if (Owner->WasCityLaunchedThisTurn(City))
+	{
+		return nullptr;
+	}
+	if (bEmergency && City == EmergencyNear)
+	{
+		return nullptr; // 被围城是接收方，不从它自己抽兵
+	}
+	const int32 Troops = City->GetTroops();
+	if (!bEmergency && Troops < Line)
+	{
+		return nullptr; // 平时：没攒够阈值，留家待发展，不抽
+	}
+	const int32 MaxSpare = Troops - Keep; // 可抽上限（留守底线）
+	if (MaxSpare < Owner->BaseParams.MinLaunchForce)
+	{
+		return nullptr; // 抽了守军就见底，宁可守家
+	}
+	if (!bEmergency && !FindWeakestReachableCity(Owner))
+	{
+		return nullptr; // 平时：该城找不到可达目标，试别的城
+	}
+
+	const int32 Overflow = Troops - Line;
+	const int32 Launch = bEmergency ? MaxSpare : ((Overflow > 0) ? Overflow : MaxSpare);
+	// 出兵自带粮（按出击兵力给一点补给，避免行军即饿死；不抽空城池）
+	const int32 Food = FMath::Min(City->GetResource(EResourceType::Food), Launch);
+	// 兵种：按 RangedRatio 补缺口（近战/远程混编）；表里没配该兵种时 IssueUnit 内部退回城的默认兵种
+	const EHexSoldierType Type = PickLaunchType(Owner);
+	AHexSoldier* Soldier = City->IssueUnit(Launch, Food, 0, Type);
+	if (!Soldier)
+	{
+		return nullptr; // 出兵失败（无相邻空格/兵力不足），试别的城
+	}
+	// 读得出来"到底出了什么兵"：旋钮没生效 / 表没配 Ranged 时，这里会显示实际类名
+	UE_LOG(LogEnemyAI, Log, TEXT("[出兵] %s 出击 %d（兵种=%s 实际类=%s）"), *City->GetShortName(), Launch,
+		*StaticEnum<EHexSoldierType>()->GetNameStringByValue(static_cast<int64>(Type)), *Soldier->GetClass()->GetName());
+	Owner->MarkCityLaunchedThisTurn(City);
+	Owner->ConsumeBook();
+	return Soldier;
+}
+
+AHexSoldier* AcquireCombatUnit(UEnemyAISubsystem* Owner, bool bEmergency, const AHexCity* EmergencyNear)
+{
+	UHexMapSubsystem* Map = Owner->GetMap();
 	if (!Map)
 	{
 		return nullptr;
 	}
 
 	// 1) 指挥已有空闲敌兵（无任务者）：占 1 书
-	for (AHexSoldier* S : Map->GetSoldiersOfFaction(T.World.SelfFaction))
+	if (AHexSoldier* Idle = TakeIdleSoldier(Owner, Map))
 	{
-		if (!S || T.Ledger.CommandedSoldiers.Contains(S))
-		{
-			continue;
-		}
-		if (S->CurrentMission.Type != EHexMissionType::Idle)
-		{
-			continue; // 已有任务的兵不抢
-		}
-		T.Ledger.CommandedSoldiers.Add(S);
-		T.Ledger.Books--;
-		return S;
+		return Idle;
 	}
 
-	// 2) 从敌城出兵成军：占 1 书
-	//    平时(bEmergency=false)：只从攒够阈值(溢出/满编压线)的城出击，保留 DefenseReserveFraction 底线。
-	//    紧急回防(bEmergency=true)：允许从低于阈值的城抽兵增援被围城，只保留 EmergencyReserveFraction
-	//    底线(且不低于 EmergencyMinKeep)，并优先从离被围城最近的敌城出兵（就近防守）；被围城自身不抽。
-	const int32 Line = GetEffectiveAttackLine(T);
-	const int32 Keep = FMath::Max(T.Cfg.EmergencyMinKeep,
-		FMath::FloorToInt(static_cast<float>(Line) * (bEmergency ? T.Cfg.EmergencyReserveFraction : T.Cfg.DefenseReserveFraction)));
+	// 2) 从敌城出兵成军：占 1 书。平时只从攒够阈值的城出击（保留 DefenseReserveFraction 底线）；
+	//    紧急回防允许从低于阈值的城抽兵增援被围城，只保留 EmergencyReserveFraction（且不低于 EmergencyMinKeep）。
+	const int32 Line = GetEffectiveAttackLine(Owner);
+	const int32 Keep = ComputeKeepFloor(Owner, Line, bEmergency);
 
-	// 紧急时按"离被围城最近"排序，让最近的有兵城先出（就近防守）
-	TArray<AHexCity*> Sources = Map->GetCitiesOfFaction(T.World.SelfFaction);
+	TArray<AHexCity*> Sources = Map->GetCitiesOfFaction(Owner->GetFaction());
 	if (bEmergency && EmergencyNear)
 	{
-		Sources.Sort([&](const AHexCity& A, const AHexCity& B)
-		{
-			return UHexMathLibrary::HexDistance(A.GetHexCoord(), EmergencyNear->GetHexCoord())
-			     < UHexMathLibrary::HexDistance(B.GetHexCoord(), EmergencyNear->GetHexCoord());
-		});
+		SortByNearestTo(Sources, EmergencyNear); // 就近防守：离被围城最近的城先出兵
 	}
 
 	for (AHexCity* C : Sources)
 	{
-		if (!C || T.Ledger.LaunchedCities.Contains(C))
+		if (!C)
 		{
 			continue;
 		}
-		if (bEmergency && C == EmergencyNear)
+		if (AHexSoldier* S = TryLaunchFromCity(Owner, C, Line, Keep, bEmergency, EmergencyNear))
 		{
-			continue; // 被围城是接收方，不从它自己抽兵
+			return S;
 		}
-		const int32 Troops = C->GetTroops();
-		if (!bEmergency && Troops < Line)
-		{
-			continue; // 平时：没攒够阈值，留家待发展，不抽
-		}
-		const int32 MaxSpare = Troops - Keep; // 可抽上限（留守底线）
-		if (MaxSpare < T.Cfg.MinLaunchForce)
-		{
-			continue; // 抽了守军就见底，宁可守家
-		}
-		if (!bEmergency && !FindWeakestReachableCity(T))
-		{
-			continue; // 平时：该城找不到可达目标，试别的城
-		}
-		// 平时：天然溢出优先，满编压线城(溢出=0)改抽打击部队(=MaxSpare)；紧急：直接抽打击部队
-		const int32 Overflow = Troops - Line;
-		const int32 Launch = bEmergency ? MaxSpare : ((Overflow > 0) ? Overflow : MaxSpare);
-		// 出兵自带粮（按出击兵力给一点补给，避免行军即饿死；不抽空城池）
-		const int32 Food = FMath::Min(C->GetResource(EResourceType::Food), Launch);
-		AHexSoldier* Soldier = C->IssueUnit(Launch, Food, 0);
-		if (!Soldier)
-		{
-			continue; // 出兵失败（无相邻空格/兵力不足），试别的城
-		}
-		T.Ledger.LaunchedCities.Add(C);
-		T.Ledger.Books--;
-		return Soldier;
 	}
 	return nullptr;
 }
 
-AHexSoldier* FindHostileArmyNearOurCities(const FEnemyAITurn& T, int32 Range)
+// 某城是否受威胁（Range 内有可追敌兵），OutNearest = 最近敌兵距离（无威胁城也照样算出来）。
+static bool EvaluateThreat(const AHexCity* City, const TArray<AHexSoldier*>& Hostiles, int32 Range, int32& OutNearest)
 {
-	if (!T.World.Map || Range < 0)
+	bool bThreatened = false;
+	OutNearest = MAX_int32;
+	for (AHexSoldier* H : Hostiles)
 	{
-		return nullptr;
-	}
-	TArray<AHexSoldier*> Candidates;
-	CollectHostileSoldiers(T, Candidates);
-
-	AHexSoldier* Best = nullptr;
-	int32 BestDist = MAX_int32;
-	for (AHexSoldier* H : Candidates)
-	{
-		if (!H || H->IsDead())
+		if (!IsHuntableEnemy(H))
 		{
 			continue;
 		}
-		// 不追逃兵：正在撤退的敌军不是威胁也不必猎杀，避免无限追击死循环。
-		if (H->ShouldRetreat() || H->CurrentMission.Type == EHexMissionType::EnterCity)
+		const int32 D = UHexMathLibrary::HexDistance(City->GetHexCoord(), H->GetHexCoord());
+		OutNearest = FMath::Min(OutNearest, D);
+		if (D <= Range)
 		{
-			continue;
-		}
-		// 离任意我方城池的距离（取最近的那座我城）
-		int32 DistToUs = MAX_int32;
-		for (AHexCity* C : T.World.Map->GetCitiesOfFaction(T.World.SelfFaction))
-		{
-			if (C)
-			{
-				DistToUs = FMath::Min(DistToUs, UHexMathLibrary::HexDistance(C->GetHexCoord(), H->GetHexCoord()));
-			}
-		}
-		if (DistToUs <= Range && DistToUs < BestDist)
-		{
-			BestDist = DistToUs;
-			Best = H;
+			bThreatened = true;
 		}
 	}
-	return Best;
+	return bThreatened;
 }
 
-AHexCity* FindThreatenedOwnCity(const FEnemyAITurn& T, int32 Range)
+AHexCity* FindThreatenedOwnCity(const UEnemyAISubsystem* Owner, int32 Range)
 {
-	if (!T.World.Map || Range < 0)
+	if (!Owner->GetMap() || Range < 0)
 	{
 		return nullptr;
 	}
 	TArray<AHexSoldier*> Hostiles;
-	CollectHostileSoldiers(T, Hostiles);
+	CollectHostileSoldiers(Owner, Hostiles);
 	if (Hostiles.Num() == 0)
 	{
 		return nullptr;
@@ -625,32 +497,14 @@ AHexCity* FindThreatenedOwnCity(const FEnemyAITurn& T, int32 Range)
 
 	AHexCity* Best = nullptr;
 	int32 BestThreat = MAX_int32; // 取"受威胁且守军最薄弱"的城（最需救援）
-	for (AHexCity* C : T.World.Map->GetCitiesOfFaction(T.World.SelfFaction))
+	for (AHexCity* C : Owner->GetMap()->GetCitiesOfFaction(Owner->GetFaction()))
 	{
 		if (!C)
 		{
 			continue;
 		}
-		bool bThreatened = false;
 		int32 Nearest = MAX_int32;
-		for (AHexSoldier* H : Hostiles)
-		{
-			if (H && !H->IsDead())
-			{
-				// 正在撤退的敌军是在逃离，不算威胁，不计入（避免为逃兵浪费回防）。
-				if (H->ShouldRetreat() || H->CurrentMission.Type == EHexMissionType::EnterCity)
-				{
-					continue;
-				}
-				const int32 D = UHexMathLibrary::HexDistance(C->GetHexCoord(), H->GetHexCoord());
-				Nearest = FMath::Min(Nearest, D);
-				if (D <= Range)
-				{
-					bThreatened = true;
-				}
-			}
-		}
-		if (!bThreatened)
+		if (!EvaluateThreat(C, Hostiles, Range, Nearest))
 		{
 			continue;
 		}
@@ -662,31 +516,6 @@ AHexCity* FindThreatenedOwnCity(const FEnemyAITurn& T, int32 Range)
 		}
 	}
 	return Best;
-}
-
-int32 CountDraftableCities(const FEnemyAITurn& T, const AHexCity* Exclude)
-{
-	if (!T.World.Map)
-	{
-		return 0;
-	}
-	const int32 Line = GetEffectiveAttackLine(T);
-	const int32 Keep = FMath::Max(T.Cfg.EmergencyMinKeep,
-		FMath::FloorToInt(static_cast<float>(Line) * T.Cfg.EmergencyReserveFraction));
-	int32 N = 0;
-	for (AHexCity* C : T.World.Map->GetCitiesOfFaction(T.World.SelfFaction))
-	{
-		if (!C || C == Exclude)
-		{
-			continue;
-		}
-		// 自身守军超出紧急底线、且够一支最小出击兵力 → 可作为紧急增援来源
-		if (C->GetTroops() - Keep >= T.Cfg.MinLaunchForce)
-		{
-			N++;
-		}
-	}
-	return N;
 }
 
 } // namespace EnemyAI

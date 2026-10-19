@@ -9,7 +9,7 @@
 1. **放对位置**：`SubSystem/<Xxx>Subsystem.h/.cpp`。
 2. **基类与宏**：
    ```cpp
-   UCLASS(Blueprintable, Abstract)   // 需要蓝图派生的具体类时用 Blueprintable
+   UCLASS(Abstract)                  // 只有"将来要被蓝图继承"时才加 Blueprintable（2026-09-28 起非必需）
    class UXxxSubsystem : public UWorldSubsystem
    {
        GENERATED_BODY()
@@ -17,26 +17,19 @@
        virtual void Initialize(FSubsystemCollectionBase& Collection) override;
    };
    ```
-3. **对外能力**：每个想给用户/别的模块用的函数：
+3. **对外能力**：每个想给别的模块用的函数 = `.h` 里 `public` + 一句话中文注释（干什么、返回含义、边界）。
+   只有"确实要给蓝图用"时才加蓝图宏（2026-09-28 起非必需）：
    ```cpp
-   // 一句话中文说明：干什么、返回含义、边界
-   UFUNCTION(BlueprintCallable, Category = "Xxx")
+   UFUNCTION(BlueprintCallable, Category = "Xxx")   // 可选
    void DoSomething();
-   // 纯查询用 BlueprintPure
-   UFUNCTION(BlueprintPure, Category = "Xxx")
-   bool TryGet(int32& Out) const;
    ```
 4. **跨模块通知**：用动态多播委托，别让别模块反过来调你。
    ```cpp
    DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnXxxChanged, int32, Value);
-   UPROPERTY(BlueprintAssignable, Category = "Xxx")
+   UPROPERTY(BlueprintAssignable, Category = "Xxx")   // 标 BlueprintAssignable 可选
    FOnXxxChanged OnXxxChanged;
    ```
-5. **留用户实现钩子**：
-   ```cpp
-   UFUNCTION(BlueprintImplementableEvent, Category = "Xxx")
-   void BP_OnXxxHappened();
-   ```
+5. **蓝图事件钩子**：**已停用**（用户不写蓝图）。别再新增 `BlueprintImplementableEvent`；现存活的只剩 `AHexSoldier::OnAttack`（BP_Army 在用）。
 6. **内部状态私有**：helper、`TMap` 缓存、`FTimerHandle` 等放 `private`，**不**加 `Blueprint*` 标记。
 7. **取别的子系统**：`GetWorld()->GetSubsystem<UHexMapSubsystem>()`，不缓存裸指针跨模块持有。
 
@@ -47,7 +40,7 @@
 1. 放 `Entity/Hex<Xxx>.h/.cpp`，继承 `AHexEntity`。
 2. 类型/阵营唯一真相放 `Info`（沿用 `FHexEntityInfo`）；不要自己另起一套坐标体系。
 3. `BeginPlay` 里 `RegisterEntity`（已在 `HexMapSubsystem` 收口）；需要初始化坐标走 `InitEntity` / `InitAllEntities`。
-4. 暴露给蓝图的能力同样用 `BlueprintCallable/Pure` + 中文注释 + `Category`。
+4. 对外能力保持 `public` + 中文注释；蓝图宏可选（见 A.3）。
 
 ---
 
@@ -70,4 +63,8 @@
 
 ## E. 自检（交付前）
 
-见 `AGENTS.md` §5。重点：只动自己文件夹、公开接口有中文注释+Category、更新了 `MODULE_INDEX.md` 和契约、编译无新 warning。
+见 `AGENTS.md` §5。重点：只动自己文件夹、公开接口有中文注释、更新了 `MODULE_INDEX.md` 和契约、编译无新 warning。
+
+**另外：收尾必须自己跑验收门** —— `Saved\runcmd\accept.ps1 -Full -Feed`（新模块/大改动），判决行原样贴进汇报；红灯先读差异说明根因，**不要自己重存基线**（那是用户的决定）。判据清单与四条纪律见 `AGENTS.md` §8。
+
+**改的是"行为"**（AI 决策 / 数值 / 规则）时，还要**自己看见效果**：动手前先按 `PLAYTEST.md` 记一份基线（`Replay.Auto <种子> <回合数>` 跑一局，或 `ai_sweep.ps1` 三种子），改完再跑同一个种子，汇报里写"改前 → 改后"的数字。别只让用户跑跑试。

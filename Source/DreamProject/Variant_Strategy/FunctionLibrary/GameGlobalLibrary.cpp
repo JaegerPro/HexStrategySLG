@@ -1,13 +1,14 @@
 #include "GameGlobalLibrary.h"
 #include "Engine/EngineTypes.h"   // UEngineTypes::ConvertToTraceType
+#include "Engine/Engine.h"        // GEngine / FWorldContext（解析当前游戏世界）
 #include "StrategyGameMode.h"
 #include "StrategyPlayerController.h"
 #include "Engine/GameInstance.h"
-#include "SubSystem/UIManagerSubsystem.h"
+#include "UIManagerSubsystem.h"
 #include "InteractionSubsystem.h"  // UInteractionSubsystem
 #include "HighlightSubsystem.h"    // UHighlightSubsystem
 #include "Core/HexGridManager.h" // AHexGridManager
-#include "SubSystem/SelectionSubsystem.h" // USelectionSubsystem
+#include "SelectionSubsystem.h" // USelectionSubsystem
 #include "HexMapSubsystem.h"    // GetHexMapSubsystem
 #include "ArmySubsystem.h"      // GetArmySubsystem
 #include "DiplomacySubsystem.h" // GetDiplomacySubsystem
@@ -26,6 +27,62 @@ UHexMapSubsystem* UGameGlobalLibrary::GetHexMapSubsystem(const UObject* WorldCon
 {
 	UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
 	return World ? World->GetSubsystem<UHexMapSubsystem>() : nullptr;
+}
+
+namespace
+{
+	// 没给 WorldContext 时，取"当前正在跑的那个世界"（PIE / Game）。
+	// 单世界游戏足够；多世界（分屏 / 编辑器预览）请用带上下文的重载。
+	UWorld* ResolveGameWorld()
+	{
+		if (!GEngine)
+		{
+			return nullptr;
+		}
+		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+		{
+			if (Ctx.WorldType == EWorldType::Game || Ctx.WorldType == EWorldType::PIE)
+			{
+				if (UWorld* W = Ctx.World())
+				{
+					return W;
+				}
+			}
+		}
+		return nullptr;
+	}
+}
+
+bool UGameGlobalLibrary::GetTileGroundLocation(const UObject* WorldContextObject, const FHexCoord& Coord, FVector& OutLocation)
+{
+	OutLocation = FVector::ZeroVector;
+
+	UWorld* World = WorldContextObject
+		? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull)
+		: nullptr;
+	if (!World)
+	{
+		World = ResolveGameWorld();
+	}
+	if (!World)
+	{
+		return false;
+	}
+
+	const UHexMapSubsystem* Map = World->GetSubsystem<UHexMapSubsystem>();
+	const AHexGridManager* Grid = Map ? Map->GetGridManager() : nullptr;
+	if (!Grid)
+	{
+		return false;
+	}
+
+	// 唯一的"格子号 → 贴地世界坐标"实现
+	return Grid->GetTileWorldLocationOnTerrain(Coord, OutLocation);
+}
+
+bool UGameGlobalLibrary::GetTileGroundLocation(const FHexCoord& Coord, FVector& OutLocation)
+{
+	return GetTileGroundLocation(static_cast<const UObject*>(nullptr), Coord, OutLocation);
 }
 
 UArmySubsystem* UGameGlobalLibrary::GetArmySubsystem(const UObject* WorldContextObject)

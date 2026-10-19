@@ -3,7 +3,7 @@
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "Kismet/GameplayStatics.h"   // 模板版需要，放头文件里 C++ 才能直接用
-#include "SubSystem/UIManagerSubsystem.h"
+#include "UIManagerSubsystem.h"
 #include "HexMathLibrary.h"            // FHexCoord
 #include "SelectionSubsystem.h"       // USelectionSubsystem / ESelectionSlot / FSelectionSlotData
 #include "GameGlobalLibrary.generated.h"
@@ -39,6 +39,18 @@ public:
 	// 全局取地图门面子系统（实体登记表 / 寻路 / 网格查询）
 	UFUNCTION(BlueprintPure, Category = "Global", meta = (WorldContext = "WorldContextObject"))
 	static UHexMapSubsystem* GetHexMapSubsystem(const UObject* WorldContextObject);
+
+	// 【往地上放东西的唯一入口】格子号 → 该格"贴地"的世界坐标（XY = 格心，Z = 地形高度）。
+	// 以后一律调这个，不要自己 GetActorLocation() + HexToWorld 再补 Z —— 那种手写在项目里
+	// 一度有三份，三份的 fallback 还不一样，正是"有的贴地有的不贴"的来源。
+	// 内部自己去拿 HexMapSubsystem / GridManager，调用方不用关心它们。
+	// 蓝图：节点自动隐藏 WorldContext 引脚；C++：用下面那个不带上下文的版本。
+	UFUNCTION(BlueprintPure, Category = "Global|Hex", meta = (WorldContext = "WorldContextObject"))
+	static bool GetTileGroundLocation(const UObject* WorldContextObject, const FHexCoord& Coord, FVector& OutLocation);
+
+	// C++ 便利版：不传 WorldContext（自动取当前游戏世界）。一句话：
+	//     UGameGlobalLibrary::GetTileGroundLocation(Coord, OutLocation)
+	static bool GetTileGroundLocation(const FHexCoord& Coord, FVector& OutLocation);
 
 	// 全局取军队子系统（交战 / 攻城 / 进城结算）
 	UFUNCTION(BlueprintPure, Category = "Global", meta = (WorldContext = "WorldContextObject"))

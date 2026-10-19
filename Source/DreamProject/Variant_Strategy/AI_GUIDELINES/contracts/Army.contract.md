@@ -3,7 +3,7 @@
 > 状态：生效中（用户于 2026-07-16 将"军队相关逻辑"整体移交本 agent 负责）
 > 配套：沿用 `AGENTS.md` 第 3/4/6/7 节（模块通信、蓝图暴露、风格、增量工作流）
 > 本文件即是"军队 AI 的自律规范"，每轮开工先读它，动手前看 `## 待办/依赖`。
-> 最后更新：2026-07-27（Step18）；逐 step 变更历史已迁至 `Army.history.md`，本文只保留**当前**状态，不记历史。
+> 最后更新：2026-09-20（断粮规则 + 任务规则层归属）；逐 step 变更历史已迁至 `Army.history.md`，本文只保留**当前**状态，不记历史。
 
 ---
 
@@ -13,10 +13,11 @@
 |---|---|
 | `Entity/HexSoldier.h / .cpp` | 单个士兵/单位（移动、战斗、血量、回合重置） |
 | `Entity/TroopVisualComponent.h / .cpp` | 军队小兵视觉组件：`HexSoldier` 在构造函数 `CreateDefaultSubobject` 创建；按兵力生成/管理小兵骨骼网格、阵营染色、idle/攻击/死亡动画、受击反馈 |
+| `Entity/MissionRule.h / .cpp` + `Entity/MissionRule_*.cpp` | **任务规则层**（2026-09-20 经用户同意补入）。`GetMissionRule(Type)` 把"这个任务该去哪（ResolveGoal）/ 够不够得着（Readiness）/ 到站干什么（Execute）"按类型分文件回答：MoveTo 走基类默认，Attack / Capture / Construct / EnterCity 各一个文件。**归属理由**：它只服务 `HexSoldier` 的任务（`MissionRule.h` 直接 include `HexSoldier.h`），是士兵行为的一部分；且"落点/就位判断"一旦出错，表现就是"兵走错路 / 卡死 / 原地打转"——属军队模块的故障面。 |
 | `Entity/HexArmy.h / .cpp`（**待建，见 §5**） | 军队编组容器（多单位成军、归属阵营） |
 | `SubSystem/ArmySubsystem.h / .cpp`（**待建，见 §5**） | 全军管理器：单位登记表、阵营军队状态、下令/战斗结算入口 |
 
-> **所有权再声明**：`HexSoldier` 原归"实体模块 agent"。自本规范生效起，士兵/单位相关逻辑**全部归我**（军队模块），实体模块 agent 不再改动 `HexSoldier`。其余 `Entity/*`（HexBuilding/HexCity/HexEntity）仍属实体模块，我不碰。
+> **所有权再声明**：`HexSoldier` 原归"实体模块 agent"。自本规范生效起，士兵/单位相关逻辑**全部归我**（军队模块），实体模块 agent 不再改动 `HexSoldier`。其余 `Entity/*`（HexBuilding/HexCity/HexEntity）仍属实体模块，我不碰——**唯一例外是上表新增的任务规则层 `MissionRule*`**，它随本次一并划入，理由见该行。
 > 若你也想把 `HexArmy` / `ArmySubsystem` 并入别处，告诉我即可调整。
 
 ---
@@ -33,7 +34,7 @@
 ## 3. 军队领域范围（进来 / 不进来）
 
 **进来（我负责）：**
-- 士兵单位的移动（沿路径插值 `MoveAlongPath`、停止 `StopMoving`）。
+- 士兵单位的移动（沿路径插值 `ExecuteMove`、停止 `StopMoving`）。
 - 战斗（受伤 `TakeDamageAmount`、死亡 `IsDead`/`OnDeath`、攻击结算）。
 - 移动力 / 血量 等运行期数值，以及回合开始时的重置（`OnNewTurn`）。
 - 军队编组：哪些单位属于同一支军、归属哪个阵营（`EHexFaction`）。
@@ -110,10 +111,30 @@
   - **尸体不再被攻击（2026-08-17 补）**：士兵进入 `State==Dead`（致命命中 `HandleDefeated` 内即置）后，①`HexSoldier::TakeDamageAmount` 顶部早退，任何攻击者对其再次 `TakeDamageAmount` 都不响应（杜绝死亡动画/受击被反复触发）；②`AutoAttackComponent::TryAttack`（建筑自动攻击，位于 `Entity/`，不在只读禁区）选目标时跳过 `IsDead()` 的士兵，建筑不再锁定/攻击尸体。`HexMapSubsystem::FindHostileSoldiersInRange` 属只读禁区，不动其签名；尸体在其死亡动画播完（`OnDeathAnimFinished` → `Owner->Destroy()`）前仍占位，靠上述两层过滤避免被攻击。
   - **`TroopAnimBlueprint`（2026-08-17 晚重新引入，可选、非破坏性）**：蒙太奇混合需要 AnimInstance+Slot 才能显示，而 Slot 节点在 ABP 资产里（属用户蓝图总装范围），C++ 无法凭空造。故做成**可选属性**：留空=彻底回退单节点行为、零 ABP 依赖；配了=组件给每个兵挂上该 ABP（只需一个 `DefaultSlot` 节点连 Output，无状态机），之后所有切换走 `PlaySlotAnimationAsDynamicMontage` 带 BlendIn/BlendOut。需要用户在编辑器里建一个"1 节点 Slot ABP"资产并填到组件面板的 `TroopAnimBlueprint`（身体若用同类骨骼可复用同一 ABP）。
 - **阵营染色**：复用 `AHexEntity::ApplyFactionTint`（`FactionColors` + `FactionColorParamName`），与队长身体同色。受击 `FlashHit` **复用建兵时已创建的阵营 MID** 直接写 `HitFlashColor`，延时 `RestoreFactionTint` 写回阵营色（不再每次受击新建 MID，避免大回合成千上万次分配/GC 抖动）。
-- **画面 / 性能（当前默认值，改动属画面取舍须用户点头）**：`MaxVisualTroops=24`（决定"军队看着有多大"）、`TroopsPerInstance=25`（每个 mesh 代表多少兵力）、`bCastTroopShadows=true`、`bTroopVisibleInRayTracing=true`。要压 GPU 负载按此顺序砍，别跳步：① 收方向光的 Dynamic Shadow Distance（远处不投影，近处保留画面）→ ② 关 `bTroopVisibleInRayTracing` → ③ 才动 `MaxVisualTroops`。小兵恒不参与碰撞/trace（命中检测与几百个骨骼物理体求交会打爆 Input，真实踩坑）。
-- **诊断**：`[Pure] GetOnScreenTroopMeshCount`（本队屏内小兵数，基于 `WasRecentlyRendered`，含视锥/遮挡剔除）；控制台 `DumpTroopStats`（全场/屏内/屏外/单队最多）、`TroopScreenDebug`（屏幕常驻显示开关）。**屏外数量即纯白开销**，是降负载时第一优先要消的部分。
+- **画面 / 性能（当前默认值，改动属画面取舍须用户点头）**：`MaxVisualTroops=24`（决定"军队看着有多大"）、`TroopsPerInstance=25`（每个 mesh 代表多少兵力）、`bCastTroopShadows=true`、`bTroopVisibleInRayTracing=true`。要压 GPU 负载按此顺序：① 先确认小兵网格**没勾 Support Ray Tracing**（见下条，最大单项）→ ② 收方向光的 Dynamic Shadow Distance（远处不投影、近处保留画面）→ ③ 才动 `MaxVisualTroops`。小兵恒不参与碰撞/trace（命中检测与几百个骨骼物理体求交会打爆 Input，真实踩坑）。
+- ⚠️ **`TroopSkeletalMesh` 资产禁止勾选 `Support Ray Tracing`（资产级开关，优先级高于一切组件级/skin cache 开关）**：
+  - `USkinnedMeshComponent::IsSkinCacheAllowed()` 第一步即"网格支持光追 && 光追开着 → 直接 `return true`"——其后的 `SkinCacheUsage`、`r.SkinCache.DefaultBehavior`、`r.SkinCache.Mode` **全部轮不到**。`ESkinCacheUsage::Disabled` 的官方注释亦明写："if Support Ray Tracing is enabled on the mesh, the skin cache will still be used for Ray Tracing updates"。
+  - 后果：小兵被**强制**拉进 GPU skin cache，每帧多一份蒙皮，且动态网格的光追加速结构**每帧都要重建**（姿势一直在变，无法像静态几何那样只建一次）。实测开/关这一项就是"卡出屎"与流畅的分界。
+  - 组件级 `bTroopVisibleInRayTracing` 只控制"实例进不进光追场景"，**不解除上述强制**；关它帧率会稳，但 skin cache 仍是绿。两者独立，**根治只靠资产级这一个**（已验证：资产关掉后组件勾回来依然红）。
+  - 验证用 `r.SkinCache.Visualize Overview`：**绿=在用 skin cache，红=没在用，蓝=在重算切线**（颜色定义见引擎 `BaseEngine.ini`）。
+- **诊断**：`[Pure] GetOnScreenTroopMeshCount`（本队屏内小兵数）、`[Callable] GatherOnScreenTroopLODCounts`（返回网格 LOD 级数 + 屏内按级分布）；控制台 `DumpTroopStats`（打一次）、`TroopScreenDebug`（屏幕常驻显示开关，不打 log）。**屏外数量即纯白开销**，是降负载时第一优先要消的部分。
+  - ⚠️ 屏内判定用**固定 50ms 时间窗**比对 `GetLastRenderTime()`，**不要用 `WasRecentlyRendered`**——它的窗口是 `max(容差, 上一帧时长)`，帧率越低窗口越宽，卡顿时会把几帧前还在屏幕里的也算成屏内，数字完全失真（曾因此报出"屏内=81/全场=87"的假数据）。
 
----
+### 断粮（补给线断绝）——当前规则（2026-09-18 新增）
+> 上一节标题里的"非我本次新增"指**接手基线**；本小节是新增的**常驻规则**，单列以免误导。
+
+- **两个概念别混**（排查时最容易搞错的一对）：
+  - **粮尽** = `Stockpile[Food] == 0`。由 `ConsumeUpkeep()` 处理（缺口按比例饿死；完全无粮按 `FamineStarveRate`）。**早已存在**。军队头顶条（军粮条）画的就是它。
+  - **断粮** = 补给线被切断（`bSupplied == false`）。由 `IsUnitSupplied` 沿己方涂色链 BFS 连回母城判定。**本轮起才有后果**。头顶条上看不出来（部队自带粮可能还是满的），靠 `IsStarving()` + HUD 红标"断粮"表现。
+- **断粮的后果**（对标三国志14"下回合起：混乱 + 兵力下降"）：
+  - **降攻**：`GetAttackPower() × StarveAttackMultiplier`（默认 0.5）。判据是**实时** `IsStarving()`——战斗在小回合结算，等大回合才降攻等于白挨打。
+  - **减员**：`ApplyStarvation()` 每大回合按 `StarveTroopLossRate`（默认 0.05）饿散，至少 1 兵，走 `OnTroopsSilentlyLost` + `SetTroops`（非战斗减员，不播死亡动画）。
+  - 两条**独立、可叠加**（同时粮尽 + 断粮约 10%/回合）。各由一个 `EditAnywhere` 属性控制，设 0 / 1 可单独关掉。
+- **`OnNewTurn` 的顺序是契约，不要随手调整**：`CheckSupply()` → `ApplyStarvation()` → `ConsumeUpkeep()`。
+  `CheckSupply()` 必须排在 `ApplyStarvation()` **之前**，否则结算读的是旧状态、白送一个回合的宽限。
+- **没有"连续断粮回合数"这类新状态（有意）**：只在大回合结算本身就给出"下回合起"。改这里时**不要引入此类计数器而不进 `ResetForReuse` 与状态指纹**——那正是历史上反复踩的坑（每实例状态 + 池复用 + 不进指纹 = 隐身）。
+- **进谱**：`EHexActionType::Starved`（切断 / 每回合减员）、`Supplied`（恢复）；状态翻转时另对玩家阵营发一条战报（**只发一次**，不刷屏）。
+- **HUD**：`UI/HexBillboardRenderer` 在军队头顶条右端外侧画红底"断粮"徽标（`bShowStarveBadge` 可关）。该文件属只读禁区，本轮是用户直接要求才动的。
 
 ## 9. 变更日志（已归档）
 

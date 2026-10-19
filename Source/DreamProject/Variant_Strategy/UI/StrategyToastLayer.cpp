@@ -1,12 +1,34 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "StrategyToastLayer.h"
-#include "SubSystem/DiplomacySubsystem.h"   // UDiplomacySubsystem / FOnDiplomacyMessageAdded
+#include "DiplomacySubsystem.h"   // UDiplomacySubsystem / FOnDiplomacyMessageAdded
+#include "HexCommandPlayerSubsystem.h"   // 回放中判定（回放时不弹需决策的 UI）
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
 #include "Components/Button.h"
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
+
+namespace
+{
+	/** 是否正在指令回放。回放是"放映"：
+	 *  ① 回放不注入 AI 指令（默认 bInjectAIFactions=false），AI 按同种子自己重跑 → 外交事件会重演一遍，
+	 *     不过滤就会把"历史里那次的结盟请求"当成新请求再弹给玩家；
+	 *  ② 回放中玩家也不该做任何决策（画面是历史，点了也改不了当下）。
+	 *  所以回放期间一律不弹需操作的 UI。 */
+	bool IsReplayPlaying(const UWorld* World)
+	{
+		if (!World)
+		{
+			return false;
+		}
+		if (const UHexCommandPlayerSubsystem* Player = World->GetSubsystem<UHexCommandPlayerSubsystem>())
+		{
+			return Player->IsPlaying();
+		}
+		return false;
+	}
+}
 
 // —— UStrategyToastLayer：外交消息 Toast 层 ——
 
@@ -69,6 +91,25 @@ void UStrategyToastLayer::NativeDestruct()
 
 void UStrategyToastLayer::OnDiplomacyMessageAdded(FDiplomacyMessage Msg)
 {
+	// 回放中一律不弹（AI 会把历史外交重演一遍，且回放画面不该要玩家决策）
+	if (IsReplayPlaying(GetWorld()))
+	{
+		return;
+	}
+
+	// 只留"发给玩家、需要玩家拍板"的结盟请求（这类带接受/拒绝按钮，必须弹给玩家看）。
+	// 其余（我方发出、被接受、未达成、关系变化，以及 AI 之间的互相宣战/结盟）一律不进 Toast：
+	// 那些是"情报"而非"待决策"，播报交给消息中心，否则右下角被外交消息刷屏。
+	if (bOnlyShowIncomingProposals)
+	{
+		const bool bIncomingProposalToPlayer =
+			(Msg.Type == EDiplomacyMessageType::ProposalReceived) && (Msg.To == EHexFaction::Player);
+		if (!bIncomingProposalToPlayer)
+		{
+			return;
+		}
+	}
+
 	// 同窗口内的消息先缓冲，延迟一拍统一合并，避免"一堆一起弹到脸上"
 	BufferedNew.Add(Msg);
 	if (!FlushTimerHandle.IsValid())
