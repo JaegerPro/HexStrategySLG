@@ -48,6 +48,11 @@ struct FEnemyAIInfluenceField
 	// 威胁场：分阵营。城与兵按距离衰减辐射，越远越淡。
 	TMap<EHexFaction, TArray<float>> Threat;
 
+	// 敌对威胁场：只累计"与我敌对"阵营的贡献（盟友/中立一律不计）。
+	// 为什么要另一张：Threat 是原始场（画地图用），而"我这座城危不危险"只能由敌人给出——
+	// 把盟友的兵算进来会把友军集结误判成压境。
+	TMap<EHexFaction, TArray<float>> HostileThreat;
+
 	// 各阵营影响力总量（一句话汇总用；也是"阵营强弱"最直观的那个数）
 	TMap<EHexFaction, float> Total;
 
@@ -71,6 +76,9 @@ struct FEnemyAIInfluenceField
 	EHexFaction DominantAt(const FHexCoord& C, float* OutValue = nullptr) const;
 	// 该格**除 Self 之外**所有阵营的威胁合计 —— 判断"我占这儿守不守得住"用它。
 	float ThreatOfOthers(const FHexCoord& C, EHexFaction Self) const;
+
+	// 该格敌对阵营（不含盟友/中立）的威胁合计。判"受压"用它，不要用上面的 ThreatOfOthers。
+	float HostileThreatAt(const FHexCoord& C, EHexFaction Self) const;
 };
 
 namespace EnemyAIInfluence

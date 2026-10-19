@@ -214,6 +214,22 @@ AHexCity* FindWeakestReachableCity(const UEnemyAISubsystem* Owner)
 		return nullptr;
 	}
 
+	// 方向表模式：所有出征都服务"本回合定下的那个方向"，不再各自找最弱的城。
+	// 缺兵只作为方向表里的负票（影响选哪条方向），**不在这里硬拦**——
+	// 硬拦过一次：早期各城都不到出兵线时"可投兵力"恒为 0，AI 一步不动、0 占领。
+	if (Owner->DirectionMode > 0)
+	{
+		if (const FEnemyAIDirection* Dir = Owner->GetDirection(Owner->GetFaction()))
+		{
+			AHexCity* T = Dir->Target.Get();
+			if (T && !T->IsDead())
+			{
+				return T;
+			}
+		}
+		return nullptr;
+	}
+
 	const TArray<AHexCity*> OwnCities = Map->GetCitiesOfFaction(Owner->GetFaction());
 
 	// 候选 = 所有与我方敌对的城池（含其它 AI 阵营；中立按 bAttackNeutral）
@@ -442,6 +458,31 @@ AHexSoldier* AcquireCombatUnit(UEnemyAISubsystem* Owner, bool bEmergency, const 
 	const int32 Keep = ComputeKeepFloor(Owner, Line, bEmergency);
 
 	TArray<AHexCity*> Sources = Map->GetCitiesOfFaction(Owner->GetFaction());
+
+	// 方向表模式：只有离目标近的城往前线送兵。远处城把兵留在家里发展/防守——
+	// 全帝国每座城一起往一个方向推，兵会在路上饿死（实测饥荒 34 → 1583）。
+	if (Owner->DirectionMode > 0)
+	{
+		if (const FEnemyAIDirection* Dir = Owner->GetDirection(Owner->GetFaction()))
+		{
+			if (const AHexCity* Goal = Dir->Target.Get())
+			{
+				TArray<AHexCity*> Near;
+				for (AHexCity* C : Sources)
+				{
+					if (C && UHexMathLibrary::HexDistance(C->GetHexCoord(), Goal->GetHexCoord()) <= Owner->DirectionLaunchRadius)
+					{
+						Near.Add(C);
+					}
+				}
+				if (Near.Num() > 0)
+				{
+					Sources = Near;
+				}
+			}
+		}
+	}
+
 	if (bEmergency && EmergencyNear)
 	{
 		SortByNearestTo(Sources, EmergencyNear); // 就近防守：离被围城最近的城先出兵
@@ -488,6 +529,45 @@ AHexCity* FindThreatenedOwnCity(const UEnemyAISubsystem* Owner, int32 Range)
 	{
 		return nullptr;
 	}
+
+	// 势场模式：用"敌对影响力是否压过我"判受压，而不是"半径内有没有敌兵"。
+	// 区别是时间尺度——半径判定只能看见已经贴脸的兵（反应必然迟到），
+	// 势场能看见"正在往这边集结"的那一波（还差几步就到）。
+	if (Owner->FieldMode > 0)
+	{
+		const FEnemyAIInfluenceField& Field = Owner->GetInfluenceField();
+		if (Field.IsValid())
+		{
+			AHexCity* Best = nullptr;
+			float BestRatio = Owner->FieldThreatRatio;
+			for (AHexCity* C : Owner->GetMap()->GetCitiesOfFaction(Owner->GetFaction()))
+			{
+				if (!C)
+				{
+					continue;
+				}
+				const FHexCoord At = C->GetHexCoord();
+				const float Enemy = Field.HostileThreatAt(At, Owner->GetFaction());
+				const float Mine  = Field.ThreatAt(At, Owner->GetFaction());
+				const float Ratio = Enemy / FMath::Max(1.f, Mine);
+				if (Ratio > BestRatio)
+				{
+					BestRatio = Ratio;
+					Best = C;
+				}
+			}
+			if (Best)
+			{
+				const FHexCoord At = Best->GetHexCoord();
+				UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI]   势场受压：%s 敌=%.0f 我=%.0f 比=%.2f（门槛%.2f）"),
+					*Best->GetShortName(),
+					Field.HostileThreatAt(At, Owner->GetFaction()),
+					Field.ThreatAt(At, Owner->GetFaction()), BestRatio, Owner->FieldThreatRatio);
+			}
+			return Best;
+		}
+	}
+
 	TArray<AHexSoldier*> Hostiles;
 	CollectHostileSoldiers(Owner, Hostiles);
 	if (Hostiles.Num() == 0)

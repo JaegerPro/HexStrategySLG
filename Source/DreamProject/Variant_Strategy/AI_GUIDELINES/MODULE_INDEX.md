@@ -96,6 +96,7 @@
 - 【2026-09-30 架构定板 · 配置住在"读它的人"身上】① 被多处/共享查询读的参数 → `FEnemyAIParams`（`UEnemyAISubsystem::BaseParams`，**唯一一份实例**，Details 里折叠成一组）—— **加旋钮只改这一个结构体**；② **独占**参数 → 用它那个 action（范例 `UEnemyAIActionHuntArmy::HuntRange`）。CVar 改的是 `BaseParams.X`（`Hex.AI.TargetWeight` / `Hex.AI.ConscriptRatio`）。
 - 【2026-09-30 · 上下文结构体已删】原来的 `FEnemyAITurn`（`World`+`Books`）已移除：`Score()` / `Execute()` **无参**，action 用 `Owner->GetMap()/GetFaction()/Books()/ConsumeBook()` 等问子系统；共享查询第一个参数收 `UEnemyAISubsystem*`。**加新行为 = 只加一个 action 文件。**
 - 共享查询见 `SubSystem/EnemyAI/EnemyAIQueries.h`（`EnemyAI` 命名空间 free function，**非 UFUNCTION、蓝图不可见**）
+- 势场（2026-10-19）：`FieldMode`(0=旧行为/1=读场) + `FieldThreatRatio` + `GetInfluenceField()`；`Hex.AI.Field <0|1> [比]` 控制台开关。场里 `HostileThreat` 只累计敌对阵营（盟友不计）
 - ⚠️ 分帧执行 + 士兵对象池是为解决"同帧 spawn 大量士兵卡死"，**勿回退成同步循环**。详见 `contracts/EnemyAI.contract.md`
 
 ---

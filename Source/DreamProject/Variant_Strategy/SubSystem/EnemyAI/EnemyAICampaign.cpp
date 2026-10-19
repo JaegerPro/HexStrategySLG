@@ -4,6 +4,7 @@
 #include "EnemyAISubsystem.h"   // Owner->CampaignPushRatio / GetTurn / GetMap
 #include "HexMapSubsystem.h"    // GetCitiesOfFaction
 #include "HexCity.h"            // AHexCity（GetTroops / GetHexCoord）
+#include "DiplomacySubsystem.h" // IsHostileFaction（盟友在边上不算"被压"）
 
 namespace
 {
@@ -98,6 +99,14 @@ void EnemyAICampaign::Rebuild(const UEnemyAISubsystem* Owner,
 				if (Dom == EHexFaction::None || Dom == Self)
 				{
 					continue;
+				}
+				// 盟友在边上"影响力更大"不是威胁：不分敌我会把友军当成压境方，白回防。
+				if (const UDiplomacySubsystem* Dip = Owner->GetDip())
+				{
+					if (!Dip->IsHostileFaction(Self, Dom))
+					{
+						continue;
+					}
 				}
 				const float MineV = Field.ThreatAt(At, Self);
 				if (DomV > MineV && (DomV - MineV) > WorstGap)

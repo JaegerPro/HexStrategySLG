@@ -26,6 +26,8 @@
   本回合"已用过"的记号（已出兵的城 / 已指挥的兵 / 剩余命令书）本来就是子系统成员，`Ledger` 随之消失。**加新行为 = 只加一个 action 文件，不碰任何共享结构。**
 - **参数表可外部化（2026-09-30）**：`FEnemyAIParams`（`BaseParams`）的旋钮可写进 `Config/GameConfig.ini` 的 `[EnemyAISubsystem]` 段，键为 `BaseParams.字段名`（如 `BaseParams.EngageRange = 4`）；由 `UEnemyAISubsystem::OnWorldBeginPlay` 最前面调 `ConfigInject::ApplyTo(this)` 注入。⚠ 配置表在**进程内只读一次**（`ConfigInject.cpp` 的 `LoadTable` 是函数内 static），改完 ini 要**重启编辑器**（只重开 PIE 不重读）；不用重编译。段内也能写子系统自身字段（`CommandBudget` 等，无前缀）。⚠ ini 里的值是**基准值**，按阵营个性调制后才生效（`SupplyRange` / 各 `*ReserveFraction` 等），运行期真实值看 `[EnemyAI] === T? 阵营? 开始` 日志。
 - **个性**：`FactionPersonalities`（逐阵营评估权重覆盖；留空则按枚举值+本局随机种自动派生）
+- **势场开关（2026-10-19）**：`FieldMode`（0=旧行为，1=读影响力场；`Hex.AI.Field <0|1> [受压门槛]`）+ `FieldThreatRatio`（敌我影响力比超过它才算"被压"）+ `GetInfluenceField()`（本回合场快照，只读）。
+  接线只动一处：`FindThreatenedOwnCity` 在 `FieldMode>0` 时改判"敌对影响力压过我"（不再是"半径内有没有敌兵"）。`FEnemyAIInfluenceField::HostileThreat` 是按外交关系筛过的"只算敌人"通道（盟友/中立不计）。
 
 **共享查询**（`EnemyAIQueries.h`，`EnemyAI` 命名空间的 free function，**非 UFUNCTION，蓝图不可见**）：
 第一个参数统一是"要问谁拿世界 / 状态"：只读查询收 `const UEnemyAISubsystem*`，会改状态 / 扣书的（`AcquireCombatUnit`）收 `UEnemyAISubsystem*`。

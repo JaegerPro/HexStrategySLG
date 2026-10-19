@@ -49,7 +49,7 @@ namespace
         }
     };
 
-    FRule_EnterCity GInstance;
+    FRule_EnterCity GRuleEnterCity;
 }
 
-const FMissionRule& GetMissionRule_EnterCity() { return GInstance; }
+const FMissionRule& GetMissionRule_EnterCity() { return GRuleEnterCity; }

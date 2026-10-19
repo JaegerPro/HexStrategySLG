@@ -55,7 +55,7 @@ namespace
         }
     };
 
-    FRule_Attack GInstance;
+    FRule_Attack GRuleAttack;
 }
 
-const FMissionRule& GetMissionRule_Attack() { return GInstance; }
+const FMissionRule& GetMissionRule_Attack() { return GRuleAttack; }

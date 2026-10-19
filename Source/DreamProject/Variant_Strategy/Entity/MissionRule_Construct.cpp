@@ -44,7 +44,7 @@ namespace
         }
     };
 
-    FRule_Construct GInstance;
+    FRule_Construct GRuleConstruct;
 }
 
-const FMissionRule& GetMissionRule_Construct() { return GInstance; }
+const FMissionRule& GetMissionRule_Construct() { return GRuleConstruct; }

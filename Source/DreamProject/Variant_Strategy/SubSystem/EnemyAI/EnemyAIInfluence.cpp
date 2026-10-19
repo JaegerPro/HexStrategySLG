@@ -7,6 +7,7 @@
 #include "HexCity.h"            // AHexCity（GetTroops / OwnedBuildings）
 #include "HexSoldier.h"         // AHexSoldier（GetTroops / IsDead）
 #include "HexBuilding.h"        // AHexBuilding（bCompleted / BuildingType）
+#include "DiplomacySubsystem.h" // IsHostileFaction（分清敌我：盟友/中立不计入敌对威胁）
 
 namespace
 {
@@ -153,6 +154,21 @@ float FEnemyAIInfluenceField::ThreatOfOthers(const FHexCoord& C, EHexFaction Sel
 	return Sum;
 }
 
+float FEnemyAIInfluenceField::HostileThreatAt(const FHexCoord& C, EHexFaction Self) const
+{
+	if (!IsValid() || !InField(C.Q, C.R))
+	{
+		return 0.f;
+	}
+	const TArray<float>* Arr = HostileThreat.Find(Self);
+	if (!Arr)
+	{
+		return 0.f;
+	}
+	const int32 I = Index(C);
+	return Arr->IsValidIndex(I) ? (*Arr)[I] : 0.f;
+}
+
 // ———————————————————— 重算 ————————————————————
 
 void EnemyAIInfluence::Rebuild(const UEnemyAISubsystem* Owner, FEnemyAIInfluenceField& Out)
@@ -271,6 +287,33 @@ void EnemyAIInfluence::Rebuild(const UEnemyAISubsystem* Owner, FEnemyAIInfluence
 			}
 		}
 		Out.Total.Add(F, Sum);
+	}
+
+	// 6.5) 敌对威胁场 —— 按外交关系筛：只留"敌人"的贡献。
+	// 这一步必须在全阵营 Threat 之后：先有原始场，再按关系做一次"减法"。
+	if (const UDiplomacySubsystem* Dip = Owner->GetDip())
+	{
+		for (EHexFaction F : Factions)
+		{
+			TArray<float>& Sum = Out.HostileThreat.FindOrAdd(F);
+			Sum.Init(0.f, Cells);
+			for (EHexFaction G : Factions)
+			{
+				if (G == F || !Dip->IsHostileFaction(F, G))
+				{
+					continue;   // 自己 / 盟友 / 中立：都不是威胁
+				}
+				const TArray<float>* Arr = Out.Threat.Find(G);
+				if (!Arr || Arr->Num() != Cells)
+				{
+					continue;
+				}
+				for (int32 i = 0; i < Cells; ++i)
+				{
+					Sum[i] += (*Arr)[i];
+				}
+			}
+		}
 	}
 
 	// 7) 价值场 —— 资源点 + 完工经济建筑 + 城体量（对地不对人）

@@ -62,7 +62,7 @@ namespace
         }
     };
 
-    FRule_Capture GInstance;
+    FRule_Capture GRuleCapture;
 }
 
-const FMissionRule& GetMissionRule_Capture() { return GInstance; }
+const FMissionRule& GetMissionRule_Capture() { return GRuleCapture; }

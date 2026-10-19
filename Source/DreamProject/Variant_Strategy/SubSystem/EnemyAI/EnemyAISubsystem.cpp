@@ -347,6 +347,25 @@ void UEnemyAISubsystem::ObserveStrategy()
 	// —— 2) 基于快照的判断：战役计划（必须用刚建好的场）——
 	EnemyAICampaign::Rebuild(this, Influence, Campaigns);
 
+	// —— 3) 方向压力表：多规则投票选一条方向，带锁定期（DirectionMode=0 时不算，保持旧行为）——
+	if (DirectionMode > 0)
+	{
+		EnemyAIDirection::Rebuild(this, Influence, Directions, AICurrentTurn);
+
+		// 每回合一行：方向是本功能的全部可观测面，别等到日志间隔才打。
+		TArray<EHexFaction> DirKeys;
+		Directions.GetKeys(DirKeys);
+		DirKeys.Sort([](EHexFaction A, EHexFaction B) { return static_cast<int32>(A) < static_cast<int32>(B); });
+		for (EHexFaction F : DirKeys)
+		{
+			UE_LOG(LogEnemyAI, Log, TEXT("%s"), *EnemyAIDirection::FormatOne(AICurrentTurn, F, Directions[F]));
+		}
+	}
+	else
+	{
+		Directions.Reset();
+	}
+
 	if (!bLog)
 	{
 		return;   // 决策要数据，日志不要
@@ -550,6 +569,54 @@ static FAutoConsoleCommandWithWorldAndArgs GHexAITargetWeightCmd(
 				AI->BaseParams.TargetDistanceWeight = FCString::Atoi(*Args[0]);
 				UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 选目标距离权重 = %d（下一回合生效）"), AI->BaseParams.TargetDistanceWeight);
 			}
+		}));
+
+// 控制台命令 Hex.AI.Field：势场决策开关（0=旧行为 1=读影响力场；只改内存值）
+static FAutoConsoleCommandWithWorldAndArgs GHexAIFieldCmd(
+	TEXT("Hex.AI.Field"),
+	TEXT("势场决策开关：0=旧行为（半径内有没有敌兵） 1=读影响力场（敌对威胁）。默认 0。"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld* World)
+		{
+			UEnemyAISubsystem* AI = World ? World->GetSubsystem<UEnemyAISubsystem>() : nullptr;
+			if (!AI)
+			{
+				return;
+			}
+			if (Args.IsValidIndex(0))
+			{
+				AI->FieldMode = FCString::Atoi(*Args[0]);
+			}
+			if (Args.IsValidIndex(1))
+			{
+				AI->FieldThreatRatio = FCString::Atof(*Args[1]);
+			}
+			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 势场模式 = %d（受压门槛 %.2f；下一回合生效）"),
+				AI->FieldMode, AI->FieldThreatRatio);
+		}));
+
+// 控制台命令 Hex.AI.Direction：方向压力表开关（0=旧行为 1=按方向表；只改内存值）
+static FAutoConsoleCommandWithWorldAndArgs GHexAIDirectionCmd(
+	TEXT("Hex.AI.Direction"),
+	TEXT("方向压力表：0=每回合挑最弱的城 1=投票选一条方向并锁定 N 回合。用法 Hex.AI.Direction <0|1> [锁定回合数]"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda(
+		[](const TArray<FString>& Args, UWorld* World)
+		{
+			UEnemyAISubsystem* AI = World ? World->GetSubsystem<UEnemyAISubsystem>() : nullptr;
+			if (!AI)
+			{
+				return;
+			}
+			if (Args.IsValidIndex(0))
+			{
+				AI->DirectionMode = FCString::Atoi(*Args[0]);
+			}
+			if (Args.IsValidIndex(1))
+			{
+				AI->DirectionHoldTurns = FCString::Atoi(*Args[1]);
+			}
+			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 方向表 = %d（锁定 %d 回合；下一回合生效）"),
+				AI->DirectionMode, AI->DirectionHoldTurns);
 		}));
 
 // 控制台命令 Hex.AI.ConscriptRatio：改从军率上限（只改内存值，默认 0.3）

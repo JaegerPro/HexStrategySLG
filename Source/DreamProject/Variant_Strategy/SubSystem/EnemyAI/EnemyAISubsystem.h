@@ -12,6 +12,7 @@
 #include "EnemyAIQueries.h"   // EnemyAI 命名空间（回合开始时算自适应阈值用 GetEffectiveAttackLine）
 #include "EnemyAIInfluence.h" // 影响力场（只读观察：只算 + 只打日志，不被任何 action 读取）
 #include "EnemyAICampaign.h"  // 战役层（基于影响力快照的判断，同样只观察）
+#include "EnemyAIDirection.h" // 方向压力表（多规则投票 → 一条进攻方向，带有效期）
 #include "Tickable.h"            // FTickableGameObject：让子系统随 World 每帧 Tick（替代手开定时器）
 #include "EnemyAISubsystem.generated.h"
 
@@ -87,6 +88,43 @@ public:
 	// 这是个**阈值**不是开关 —— 含义是"我在这方向要有 (K-1) 的余量才动手"。
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Campaign", meta = (ClampMin = "0.1"))
 	float CampaignPushRatio = 1.2f;
+
+	// 势场决策开关：0 = 旧行为（固定半径里有没有敌兵）；1 = 读影响力场（敌对威胁）。
+	// 默认 0：打开后行为会变，必须能一键回到旧版做同种子对照。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Field", meta = (ClampMin = "0", ClampMax = "1"))
+	int32 FieldMode = 0;
+
+	// 势场模式下"这座城算被压"的门槛：敌对我的影响力比 > 此值才算（1 = 敌人至少与我对等）。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Field", meta = (ClampMin = "0.1"))
+	float FieldThreatRatio = 1.f;
+
+	// 本回合影响力场快照（ObserveStrategy 每回合重建）。只读；给查询/日志用，别在别处缓存引用。
+	const FEnemyAIInfluenceField& GetInfluenceField() const { return Influence; }
+
+	// —— 方向压力表（2026-10-19）：多规则投票选"一条进攻方向"，带有效期 ——
+	// 0 = 旧行为（每回合重算最弱的城）；1 = 读方向表（锁定期内所有出征都服务同一座目标城）。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "0", ClampMax = "1"))
+	int32 DirectionMode = 0;
+
+	// 方向有效期（回合）：到期才允许换方向 —— 这是"看得出一股兵往哪走"的关键。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "1"))
+	int32 DirectionHoldTurns = 4;
+
+	// 只有离方向目标这么近的城才往前线送兵。全帝国一起往一个方向推 = 兵在路上饿死（实测饥荒 34→1583）。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "1"))
+	int32 DirectionLaunchRadius = 6;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "0"))
+	float W_DirThreat = 1.f;      // ① 受压票权重
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "0"))
+	float W_DirWeak = 1.f;        // ② 机会票权重
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "0"))
+	float W_DirAlly = 0.2f;       // ③ 求援票权重
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Direction", meta = (ClampMin = "0"))
+	float W_DirShortage = 2.f;    // ④ 缺兵票权重（负票放大）
+
+	// 该阵营本回合的进攻方向；没算过 / 无方向 → nullptr。
+	const FEnemyAIDirection* GetDirection(EHexFaction F) const { return Directions.Find(F); }
 
 	// 行动集：优先级由各自 Score 决定，数组顺序无关。**只能由代码装配**（InitActions / C++ 子类）：
 	// 已摘掉 EditAnywhere —— 从编辑器挂进来的 action 没人给它焊 Owner / 注配置，会静默不工作。
@@ -198,6 +236,7 @@ private:
 	void ObserveStrategy();
 	FEnemyAIInfluenceField Influence;
 	TMap<EHexFaction, FEnemyAICampaign> Campaigns;
+	TMap<EHexFaction, FEnemyAIDirection> Directions;   // 方向表（DirectionMode 打开时才有内容）
 
 	// —— 游标 ——
 	EHexFaction AICurrentFaction = EHexFaction::Faction2;  // 当前正在跑的阵营

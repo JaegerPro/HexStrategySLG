@@ -113,6 +113,10 @@ struct FEnemyAIParams
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float MaxConscriptionRatio = 0.3f;
 
+	// 打下一座城大致需要多少倍守军的兵力（方向表判"够不够打"用）。真实结算见 ResolveSiege，这只是量级。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI", meta = (ClampMin = "1.0"))
+	float SiegeAdvantageRatio = 1.5f;
+
 	// 出击部队里远程兵的占比目标：0 = 全近战（原行为）；1 = 全远程；0.4 = 混编阵型。
 	// 为什么是"占比"而不是"指定兵种"：一支军队只能是一个兵种（IssueUnit 一次 spawn 一个类），
 	// 混编只能跨部队 —— 按"现有部队里远程占比低于目标就补远程"来配，天然形成近战在前、远程在后的阵型。
