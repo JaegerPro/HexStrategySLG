@@ -346,26 +346,32 @@ void UEnemyAISubsystem::ObserveStrategy()
 		return;
 	}
 
-	// —— 2) 基于快照的判断：战役计划（必须用刚建好的场）——
-	EnemyAICampaign::Rebuild(this, Influence, Campaigns);
+	// —— 2) 主脑：采样世界 → 修订战略（Campaign / Direction 是它内部的引擎）——
+	Brain.Observe(this, Influence, AICurrentTurn);
 
-	// —— 3) 方向压力表：多规则投票选一条方向，带锁定期（DirectionMode=0 时不算，保持旧行为）——
-	if (DirectionMode > 0)
+	// 每回合一行：主脑的决定 = "看见什么 + 决定什么"，这是可读性的唯一验收面。
 	{
-		EnemyAIDirection::Rebuild(this, Influence, Directions, AICurrentTurn);
-
-		// 每回合一行：方向是本功能的全部可观测面，别等到日志间隔才打。
-		TArray<EHexFaction> DirKeys;
-		Directions.GetKeys(DirKeys);
-		DirKeys.Sort([](EHexFaction A, EHexFaction B) { return static_cast<int32>(A) < static_cast<int32>(B); });
-		for (EHexFaction F : DirKeys)
+		TArray<EHexFaction> Keys;
+		Influence.Total.GetKeys(Keys);
+		Keys.Sort([](EHexFaction A, EHexFaction B) { return static_cast<int32>(A) < static_cast<int32>(B); });
+		for (EHexFaction F : Keys)
 		{
-			UE_LOG(LogEnemyAI, Log, TEXT("%s"), *EnemyAIDirection::FormatOne(AICurrentTurn, F, Directions[F]));
+			if (const FEnemyAIBrainState* S = Brain.Find(F))
+			{
+				UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI] 主脑 T%d 阵营%d：%s ｜ %s"),
+					AICurrentTurn, static_cast<int32>(F), *S->World.ToLine(), *S->Strategy.ToLine());
+			}
 		}
-	}
-	else
-	{
-		Directions.Reset();
+		if (DirectionMode > 0)
+		{
+			for (EHexFaction F : Keys)
+			{
+				if (const FEnemyAIDirection* D = Brain.FindDirection(F))
+				{
+					UE_LOG(LogEnemyAI, Log, TEXT("%s"), *EnemyAIDirection::FormatOne(AICurrentTurn, F, *D));
+				}
+			}
+		}
 	}
 
 	if (!bLog)
@@ -384,14 +390,17 @@ void UEnemyAISubsystem::ObserveStrategy()
 
 	// 战役：每阵营一行（按阵营号排序 —— 顺序稳定，才能逐行对照）
 	TArray<EHexFaction> Keys;
-	Campaigns.GetKeys(Keys);
+	Influence.Total.GetKeys(Keys);
 	Keys.Sort([](EHexFaction A, EHexFaction B)
 	{
 		return static_cast<int32>(A) < static_cast<int32>(B);
 	});
 	for (EHexFaction F : Keys)
 	{
-		UE_LOG(LogEnemyAI, Log, TEXT("%s"), *EnemyAICampaign::FormatOne(AICurrentTurn, F, Campaigns[F]));
+		if (const FEnemyAICampaign* C = Brain.FindCampaign(F))
+		{
+			UE_LOG(LogEnemyAI, Log, TEXT("%s"), *EnemyAICampaign::FormatOne(AICurrentTurn, F, *C));
+		}
 	}
 }
 

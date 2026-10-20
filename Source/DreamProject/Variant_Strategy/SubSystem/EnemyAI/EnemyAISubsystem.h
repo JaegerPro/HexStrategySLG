@@ -13,6 +13,7 @@
 #include "EnemyAIInfluence.h" // 影响力场（只读观察：只算 + 只打日志，不被任何 action 读取）
 #include "EnemyAICampaign.h"  // 战役层（基于影响力快照的判断，同样只观察）
 #include "EnemyAIDirection.h" // 方向压力表（多规则投票 → 一条进攻方向，带有效期）
+#include "EnemyAIBrain.h"     // 主脑：WorldView(输入) + Strategy(唯一决策) + 每阵营状态
 #include "Tickable.h"            // FTickableGameObject：让子系统随 World 每帧 Tick（替代手开定时器）
 #include "EnemyAISubsystem.generated.h"
 
@@ -124,7 +125,10 @@ public:
 	float W_DirShortage = 2.f;    // ④ 缺兵票权重（负票放大）
 
 	// 该阵营本回合的进攻方向；没算过 / 无方向 → nullptr。
-	const FEnemyAIDirection* GetDirection(EHexFaction F) const { return Directions.Find(F); }
+	const FEnemyAIDirection* GetDirection(EHexFaction F) const { return Brain.FindDirection(F); }
+
+	// 主脑状态（看见的 + 决定的）。只读；外部别缓存指针。
+	const FEnemyAIBrainState* GetBrain(EHexFaction F) const { return Brain.Find(F); }
 
 	// 行动集：优先级由各自 Score 决定，数组顺序无关。**只能由代码装配**（InitActions / C++ 子类）：
 	// 已摘掉 EditAnywhere —— 从编辑器挂进来的 action 没人给它焊 Owner / 注配置，会静默不工作。
@@ -181,7 +185,7 @@ public:
 	// —— 战役层（只读）：该阵营本回合的跨回合意图（打谁 / 打哪 / 处于哪个阶段）——
 	// 每回合由 ObserveStrategy 重算；没算过（或该阵营不存在）→ nullptr。
 	// 接线分步：A=只提频 + 提供入口（本步，无人读取）；B=CaptureCity 开始读（需配兵力配额）。
-	const FEnemyAICampaign* GetCampaign(EHexFaction F) const { return Campaigns.Find(F); }
+	const FEnemyAICampaign* GetCampaign(EHexFaction F) const { return Brain.FindCampaign(F); }
 	int32 Books() const { return TurnState.Books; }
 	void  ConsumeBook() { --TurnState.Books; }   // 出兵/征兵/指挥各占 1 本
 
@@ -235,8 +239,7 @@ private:
 	// 接线后的判据 = 同种子 playtest 逐项对照。
 	void ObserveStrategy();
 	FEnemyAIInfluenceField Influence;
-	TMap<EHexFaction, FEnemyAICampaign> Campaigns;
-	TMap<EHexFaction, FEnemyAIDirection> Directions;   // 方向表（DirectionMode 打开时才有内容）
+	FEnemyAIBrain Brain;   // 主脑：每阵营（WorldView + Strategy）；Campaign/Direction 引擎挂在里面
 
 	// —— 游标 ——
 	EHexFaction AICurrentFaction = EHexFaction::Faction2;  // 当前正在跑的阵营
