@@ -55,6 +55,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI")
 	FEnemyAIParams BaseParams;
 
+	// 战略层旋钮（情绪/节奏）—— 和兵力旋钮分开放，两个结构体各自不会越滚越大
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI|Brain")
+	FEnemyAIBrainParams BrainParams;
+
 	// 逐阵营个性覆盖；留空 = 按 枚举值+本局随机种 自动派生（见 FEnemyAIPersonality）
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EnemyAI")
 	TMap<EHexFaction, FEnemyAIPersonality> FactionPersonalities;

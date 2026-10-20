@@ -278,6 +278,9 @@ float UEnemyAIActionCeasefire::Score() const
 	const EHexFaction Self = Owner->GetFaction();
 	const int32 SelfPower = GetFactionPower(Owner, Self);
 	const int32 Hostile = CountHostile(Owner, Self);
+	const FEnemyAIBrainState* Brain = Owner->GetBrain(Self);
+	const bool bScared = Brain && Brain->World.Fear >= Owner->BrainParams.FearPeaceThreshold;
+
 	for (EHexFaction F : GetOtherFactions(Self))
 	{
 		if (!Dip->IsHostileFaction(Self, F)) continue;
@@ -285,7 +288,8 @@ float UEnemyAIActionCeasefire::Score() const
 		if (Dip->HasPendingCeasefireProposal(Self, F)) continue;
 		const bool bMultiFront = Hostile >= 2;
 		const bool bLosing = SelfPower < GetFactionPower(Owner, F) * LoseRatio;
-		if (bMultiFront || bLosing) return CeasefireScore * Owner->GetPersonality(Self).W_Diplomacy;
+		// 恐惧：被打怕了就不等了，哪怕只一条战线也主动求和
+		if (bMultiFront || bLosing || bScared) return CeasefireScore * Owner->GetPersonality(Self).W_Diplomacy;
 	}
 	return 0.f;
 }
@@ -347,6 +351,8 @@ bool UEnemyAIActionConsiderCeasefire::Execute()
 	if (!Dip) return false;
 	const EHexFaction Self = Owner->GetFaction();
 	const int32 SelfPower = GetFactionPower(Owner, Self);
+	const FEnemyAIBrainState* Brain = Owner->GetBrain(Self);
+	const bool bScared = Brain && Brain->World.Fear >= Owner->BrainParams.FearPeaceThreshold;
 
 	TArray<FDiplomacyProposal> Mine = Dip->GetProposalsTo(Self);
 	for (const FDiplomacyProposal& P : Mine)
@@ -360,7 +366,7 @@ bool UEnemyAIActionConsiderCeasefire::Execute()
 		const int32 WarTurns = Dip->GetWarDuration(P.From, Self);
 		const int32 TheirAttitude = Dip->GetAttitude(P.From, Self);
 		const bool bTired = WarTurns >= AcceptAfterWarTurns && TheirAttitude >= RefuseAttitudeBelow;
-		if (bForce || bTired)
+		if (bForce || bTired || bScared)
 		{
 			Dip->AcceptCeasefire(P.From, Self);
 			UE_LOG(LogEnemyAI, Log, TEXT("[EnemyAI]   外交：阵营%d 接受阵营%d 停战（打了%d回合，对方态度=%d%s）"),

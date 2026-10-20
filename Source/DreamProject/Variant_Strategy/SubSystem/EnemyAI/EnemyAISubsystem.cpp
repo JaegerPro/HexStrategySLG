@@ -197,7 +197,13 @@ int32 UEnemyAISubsystem::GetMinReserve(EHexFaction F) const
 float UEnemyAISubsystem::GetReserveFraction(EHexFaction F) const
 {
 	const FEnemyAIPersonality P = GetPersonality(F);
-	return FMath::Clamp(BaseParams.ReserveFraction - 0.25f * P.Aggression + 0.20f * P.Defensiveness, 0.2f, 0.9f);
+	const float Base = FMath::Clamp(
+		BaseParams.ReserveFraction - 0.25f * P.Aggression + 0.20f * P.Defensiveness, 0.2f, 0.9f);
+
+	// 恐惧的唯一兵力侧影响：被打怕了就多留兵在家（别的行为不再读 Fear）
+	const FEnemyAIBrainState* State = GetBrain(F);
+	const float Fear = State ? State->World.Fear : 0.f;
+	return FMath::Clamp(Base * (1.f + Fear * BrainParams.FearReserveBoost), 0.2f, 0.9f);
 }
 
 float UEnemyAISubsystem::GetDefenseReserveFraction(EHexFaction F) const
@@ -347,7 +353,7 @@ void UEnemyAISubsystem::ObserveStrategy()
 	}
 
 	// —— 2) 主脑：采样世界 → 修订战略（Campaign / Direction 是它内部的引擎）——
-	Brain.Observe(this, Influence, AICurrentTurn);
+	Brain.Observe(this, Influence, AICurrentTurn, BrainParams);
 
 	// 每回合一行：主脑的决定 = "看见什么 + 决定什么"，这是可读性的唯一验收面。
 	{

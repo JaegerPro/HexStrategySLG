@@ -14,6 +14,7 @@
 #include "EnemyAIInfluence.h"  // FEnemyAIInfluenceField
 #include "EnemyAICampaign.h"   // FEnemyAICampaign（战略引擎，暂留）
 #include "EnemyAIDirection.h"  // FEnemyAIDirection（方向引擎，暂留）
+#include "EnemyAIBrainParams.h" // 情绪/节奏旋钮
 
 class UEnemyAISubsystem;
 
@@ -51,11 +52,15 @@ struct FEnemyAIStrategy
 	FString ToLine() const;
 };
 
-// 每阵营一份主脑状态：看见的 + 决定的
+// 每阵营一份主脑状态：看见的 + 决定的 + 上一回合的对比基线
 struct FEnemyAIBrainState
 {
 	FEnemyAIWorldView World;
 	FEnemyAIStrategy Strategy;
+
+	// 情绪需要"变化量"才知道发生了什么（丢城/被歼），所以留一份上回合快照
+	int32 PrevCityCount = -1;
+	int32 PrevTroops = -1;
 };
 
 // 主脑本体：持有全部状态，每回合采样一次；子系统只转发，不存散字段。
@@ -64,8 +69,9 @@ class FEnemyAIBrain
 public:
 	void Reset();
 
-	// 每回合调用一次：重建影响力场由调用方负责，这里只做"采样 → 修订战略"。
-	void Observe(const UEnemyAISubsystem* Owner, const FEnemyAIInfluenceField& Field, int32 Turn);
+	// 每回合调用一次：重建影响力场由调用方负责，这里只做"采样 → 更新情绪 → 修订战略"。
+	void Observe(const UEnemyAISubsystem* Owner, const FEnemyAIInfluenceField& Field, int32 Turn,
+	             const FEnemyAIBrainParams& Params);
 
 	const FEnemyAIBrainState* Find(EHexFaction F) const;
 	const FEnemyAIDirection* FindDirection(EHexFaction F) const;

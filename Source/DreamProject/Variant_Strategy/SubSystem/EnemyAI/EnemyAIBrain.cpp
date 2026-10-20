@@ -119,7 +119,8 @@ void FEnemyAIBrain::Reset()
 	Directions.Reset();
 }
 
-void FEnemyAIBrain::Observe(const UEnemyAISubsystem* Owner, const FEnemyAIInfluenceField& Field, int32 Turn)
+void FEnemyAIBrain::Observe(const UEnemyAISubsystem* Owner, const FEnemyAIInfluenceField& Field, int32 Turn,
+	const FEnemyAIBrainParams& Params)
 {
 	if (!Owner || !Field.IsValid())
 	{
@@ -151,6 +152,21 @@ void FEnemyAIBrain::Observe(const UEnemyAISubsystem* Owner, const FEnemyAIInflue
 		S.World.Faction = F;
 		S.World.Turn = Turn;
 		S.World.Sample(Owner, Field);
+
+		// —— 情绪：恐惧 ——
+		// 来源只有两个（丢城 / 兵力骤降），影响只有两处（留家比例、求和意愿）。
+		// 每回合先按事件加、再自然衰减：打疼它 → 它怂；停手 → 它慢慢缓过来。这条曲线就是"人味"。
+		if (S.PrevCityCount >= 0 && S.World.CityCount < S.PrevCityCount)
+		{
+			S.World.Fear += Params.FearPerCityLost * static_cast<float>(S.PrevCityCount - S.World.CityCount);
+		}
+		if (S.PrevTroops > 0 && S.World.TotalTroops < S.PrevTroops * 0.8f)
+		{
+			S.World.Fear += Params.FearPerTroopLoss;   // 一回合掉两成兵 = 主力被歼
+		}
+		S.World.Fear = FMath::Clamp(S.World.Fear - Params.FearDecayPerTurn, 0.f, 1.f);
+		S.PrevCityCount = S.World.CityCount;
+		S.PrevTroops = S.World.TotalTroops;
 
 		FEnemyAIStrategy& St = S.Strategy;
 		St = FEnemyAIStrategy();
