@@ -88,6 +88,8 @@ void UEnemyAISubsystem::InitActions()
 		Actions.Add(MakeAction<UEnemyAIActionAlly>(this));        // 外交：发起结盟请求
 		Actions.Add(MakeAction<UEnemyAIActionConsiderAlliance>(this)); // 外交：应答结盟请求
 		Actions.Add(MakeAction<UEnemyAIActionDeclareWar>(this));  // 外交：宣战（背刺）
+		Actions.Add(MakeAction<UEnemyAIActionCeasefire>(this));        // 外交：战争疲劳 → 求和
+		Actions.Add(MakeAction<UEnemyAIActionConsiderCeasefire>(this)); // 外交：应答停战
 	}
 }
 
