@@ -64,3 +64,7 @@ ehthumbs.db
 # ---- 崩溃转储 ----
 *.dmp
 *.mdmp
+
+# ---- AI 协作工具的本地记忆 / 临时文件 ----
+.workbuddy/
+Temp.txt
