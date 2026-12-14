@@ -9,6 +9,7 @@
 
 class UStrategyUI;
 class UStrategyToastLayer;
+class UEnvoyNoticeLayer;
 
 /**
  *  简化策略游戏 HUD。RTS 选框 / 单位高亮已移除，仅保留 UI Widget 挂载。
@@ -26,9 +27,19 @@ protected:
 	UPROPERTY(EditAnywhere, Category="UI")
 	TSubclassOf<UStrategyUI> UIWidgetClass;
 
-	// 外交消息 Toast 层（独立叠在主 UI 之上）。指向一个 UStrategyToastLayer 子类（如 WBP_ToastLayer）。
+	// 【旧】外交消息 Toast 层。使者图标栏启用时不会再创建它（避免同一件事提示两次）；
+	// 想回退到旧样式，把 bEnableEnvoyNotice 关掉即可，这里不用改。
 	UPROPERTY(EditAnywhere, Category="UI")
 	TSubclassOf<UStrategyToastLayer> ToastLayerClass;
+
+	// 【新】外交使者图标栏：右侧常驻图标 → 点开大卡做决策。
+	// 留空则直接用 C++ 兜底样式（不建蓝图也能看到效果）；要做美术就指到一个 UEnvoyNoticeLayer 子类。
+	UPROPERTY(EditAnywhere, Category="UI")
+	TSubclassOf<UEnvoyNoticeLayer> EnvoyNoticeLayerClass;
+
+	// 使者图标栏总开关（回退用）：关掉 → 恢复旧 toast 行为。
+	UPROPERTY(EditAnywhere, Category="UI")
+	bool bEnableEnvoyNotice = true;
 
 	// 头顶血条渲染器（纯 Canvas 绘制，不挂任何 Widget/组件）。
 	// DrawHUD 每帧调它一次，批量画完全场血条。参数可在蓝图里给个子类改默认配置。

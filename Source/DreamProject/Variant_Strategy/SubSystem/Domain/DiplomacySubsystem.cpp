@@ -4,13 +4,15 @@
 #include "TurnSubsystem.h"   // UTurnSubsystem（GetTurnCount / OnTurnAdvanced：提议有效期自动作废）
 #include "HexMapSubsystem.h" // UHexMapSubsystem（GetAllEntities：概览只列实际存在的阵营）
 #include "HexEntity.h"       // AHexEntity（Info.OwnerFaction：判断某阵营是否真的在场上）
-#include "HexCommand.h"      // 指令谱（回放用）：指令基类 + 谱入口 HexCommandLog
-#include "HexCommandDiplomacy.h" // 外交这一种指令（字段 + 它自己的"喂回"）
+#include "HexCommandCall.h"  // 回放记录：一行 HEX_REPLAY_CALL
+#include "ConfigInject.h"    // [DiplomacySubsystem] 段：态度/信誉记账旋钮（数值只住一处）
+#include "VariantStrategyLog.h" // LogVariantStrategy 统一日志类别（使者配置缺省时提示）
 
 
 void UDiplomacySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	ConfigInject::ApplyTo(this);   // 先注入配置，再按它复位/建表
 	// 每局（含 PIE 重开）自动清空：外交状态随 World 生命周期走，不再靠头文件里的全局静态单例。
 	ResetDiplomacy();
 	// 按编辑器默认配置初始化开局关系（DefaultRelation + InitialRelations），不再默认全员混战。
@@ -32,6 +34,37 @@ void UDiplomacySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 			FLinearColor(0.20f, 1.00f, 1.00f), // 8 青
 			FLinearColor(1.00f, 0.20f, 0.90f), // 9 品红
 		};
+	}
+
+	// 使者默认表（仅当 Class Defaults 没配时填，可直接在编辑器里覆盖）。
+	// 不填的话使者名会回退到阵营名，而阵营名缺省是 "AI阵营N" —— 图标首字全是 "A"，一排分不清。
+	if (FactionEnvoys.Num() == 0)
+	{
+		auto AddEnvoy = [this](EHexFaction F, const TCHAR* Name, const TCHAR* Line)
+		{
+			FHexEnvoy Envoy;
+			Envoy.Name = FText::FromString(Name);
+			Envoy.Line = FText::FromString(Line);
+			Envoy.Faction = F;
+			FactionEnvoys.Add(F, Envoy);
+		};
+
+		AddEnvoy(EHexFaction::Faction2,  TEXT("蒋干"),   TEXT("丞相久慕将军之名，愿结盟好，共图大业。"));
+		AddEnvoy(EHexFaction::Faction3,  TEXT("鲁肃"),   TEXT("江东愿与将军携手，共抗强敌。"));
+		AddEnvoy(EHexFaction::Faction4,  TEXT("邓芝"),   TEXT("吾主欲与将军结为唇齿，永不相负。"));
+		AddEnvoy(EHexFaction::Faction5,  TEXT("郭图"),   TEXT("河北兵多将广，愿与将军共分天下。"));
+		AddEnvoy(EHexFaction::Faction6,  TEXT("李肃"),   TEXT("太师有令，愿与将军修好，各安其境。"));
+		AddEnvoy(EHexFaction::Faction7,  TEXT("陈宫"),   TEXT("温侯愿与将军罢兵，共御外敌。"));
+		AddEnvoy(EHexFaction::Faction8,  TEXT("蒯越"),   TEXT("荆州地广民富，愿与将军互通有无。"));
+		AddEnvoy(EHexFaction::Faction9,  TEXT("阎行"),   TEXT("西凉铁骑愿为将军之援，请结盟约。"));
+		AddEnvoy(EHexFaction::Faction10, TEXT("关靖"),   TEXT("白马义从愿与将军并肩，扫清寰宇。"));
+		AddEnvoy(EHexFaction::Faction11, TEXT("阎象"),   TEXT("吾主承天受命，愿与将军共襄盛举。"));
+		AddEnvoy(EHexFaction::Faction12, TEXT("阎圃"),   TEXT("汉中险固，愿与将军结好，互不相犯。"));
+		AddEnvoy(EHexFaction::Faction13, TEXT("张松"),   TEXT("益州富庶，吾主愿与将军结为同盟。"));
+		AddEnvoy(EHexFaction::Faction14, TEXT("成公英"), TEXT("西凉诸部愿与将军罢兵言和。"));
+		AddEnvoy(EHexFaction::Faction15, TEXT("陈登"),   TEXT("徐州百姓久苦兵戈，愿与将军共保一方。"));
+		AddEnvoy(EHexFaction::Faction16, TEXT("王修"),   TEXT("孔北海素以信义闻于天下，愿与将军结好。"));
+		AddEnvoy(EHexFaction::Faction17, TEXT("桓邻"),   TEXT("交州僻远，愿与将军通好，永为藩篱。"));
 	}
 
 	// 订阅过回合事件：每过一回合自动作废过期结盟提议（视为婉拒）。
@@ -90,6 +123,7 @@ int32 UDiplomacySubsystem::GetCurrentTurn() const
 void UDiplomacySubsystem::HandleTurnAdvanced(int32 NewTurn)
 {
 	ExpireProposals(NewTurn);
+	UpdateAttitudesPerTurn();
 }
 
 void UDiplomacySubsystem::ExpireProposals(int32 CurrentTurn)
@@ -218,10 +252,13 @@ void UDiplomacySubsystem::PurgeProposalsBetween(EHexFaction A, EHexFaction B)
 			return false;
 		});
 	}
-	// 宣战 / 断交清掉的残留提议视为作废（bAccepted=false），通知 UI 收掉弹窗
+	// 宣战 / 断交清掉的残留提议视为作废（bAccepted=false），通知 UI 收掉弹窗。
+	// 事件类型跟着提议本身的种类走：结盟作废与停战作废在回放里是两条不同的指令。
 	for (const FDiplomacyProposal& P : Purged)
 	{
-		AppendDiplomacyLog(EDiplomacyMessageType::ProposalFailed, P.From, P.To, GetRelation(P.From, P.To), false,
+		AppendDiplomacyLog(P.Type == EDiplomacyProposalType::Ceasefire
+				? EDiplomacyMessageType::CeasefireFailed : EDiplomacyMessageType::ProposalFailed,
+			P.From, P.To, GetRelation(P.From, P.To), false,
 			NSLOCTEXT("Diplomacy", "LogVoidedByRelation", "提议作废(宣战/断交)"));
 		OnDiplomacyProposalResolved.Broadcast(P.From, P.To, P.Type, false);
 	}
@@ -268,7 +305,8 @@ FText UDiplomacySubsystem::GetFactionRelationsSummary(EHexFaction SelfFaction) c
 
 	const TMap<EHexFaction, EHexRelation> Relations = GetRelations(SelfFaction);
 	TArray<FString> Lines;
-	Lines.Add(FString::Printf(TEXT("%s 的外交关系："), *GetFactionDisplayName(SelfFaction).ToString()));
+	Lines.Add(FString::Printf(TEXT("%s 的外交关系（信誉 %d）："),
+		*GetFactionDisplayName(SelfFaction).ToString(), GetReliability(SelfFaction)));
 
 	for (const TPair<EHexFaction, EHexRelation>& Pair : Relations)
 	{
@@ -286,6 +324,12 @@ FText UDiplomacySubsystem::GetFactionRelationsSummary(EHexFaction SelfFaction) c
 		{
 			Line += FString::Printf(TEXT("  (CD %d)"), GetRelationCooldownRemaining(SelfFaction, Pair.Key));
 		}
+		if (IsInCeasefire(SelfFaction, Pair.Key))
+		{
+			Line += FString::Printf(TEXT("  (休战 %d)"), GetCeasefireRemaining(SelfFaction, Pair.Key));
+		}
+		// 态度是"为什么"：关系只说明现在，态度说明这个阵营心里怎么想他。
+		Line += FString::Printf(TEXT("  态度 %+d"), GetAttitude(SelfFaction, Pair.Key));
 		Lines.Add(Line);
 	}
 
@@ -327,6 +371,27 @@ FText UDiplomacySubsystem::GetFactionDisplayName(EHexFaction F) const
 	return HexEnumToText(F);
 }
 
+FHexEnvoy UDiplomacySubsystem::GetEnvoyForFaction(EHexFaction F) const
+{
+	FHexEnvoy Result;
+	Result.Faction = F;
+
+	if (const FHexEnvoy* Configured = FactionEnvoys.Find(F))
+	{
+		Result = *Configured;
+		// 阵营以查表键为准：配置时漏填 Faction 也不会染成别的阵营。
+		Result.Faction = F;
+	}
+
+	// 名字为空一律回退阵营显示名，UI 端不必再判空。
+	if (Result.Name.IsEmpty())
+	{
+		Result.Name = GetFactionDisplayName(F);
+	}
+
+	return Result;
+}
+
 // —— 外交事件流（全量记录，含 AI 之间；供排查"AI 为什么这么做"）——
 
 void UDiplomacySubsystem::AppendDiplomacyLog(EDiplomacyMessageType Type, EHexFaction From, EHexFaction To,
@@ -339,18 +404,8 @@ void UDiplomacySubsystem::AppendDiplomacyLog(EDiplomacyMessageType Type, EHexFac
 	//   一处覆盖全部，以后新增外交动作也不用再补埋点。
 	// ActionName 记成 "<事件类型>:<关系>"（如 RelationChanged:War）—— 回放据此决定重演哪个动作，
 	// 只有事件类型是不够的：同一个 RelationChanged 可能是结盟(Allied)/宣战(War)/断交(Neutral)。
-	{
-		// Actor 传 nullptr：外交的主体是**阵营**不是实体（所以坐标留空，身份全靠 faction 栏）
-		UHexCommandDiplomacy* Cmd = HexCommandLog::Make<UHexCommandDiplomacy>(nullptr);
-		Cmd->Faction = From;                 // 发起方（外交主体是阵营，不是实体，故坐标留空）
-		Cmd->Counterpart = To;               // 对手阵营
-		Cmd->ActionName = FString::Printf(TEXT("%s:%s"),
-			*HexCommandLog::EnumName(Type), *HexCommandLog::EnumName(Relation));
-		Cmd->Detail = FString::Printf(TEXT("%s → %s  %s%s"),
-			*HexCommandLog::EnumName(From), *HexCommandLog::EnumName(To), *Cmd->ActionName,
-			bSuccess ? TEXT(" ✓") : TEXT(" ✗"));
-		HexCommandLog::Record(this, Cmd);
-	}
+	// 一枚玩家/AI 的"阵营主体"指令：没有实体，所以 Target 传 this（子系统本身），From/To 进参数。
+	HEX_REPLAY_CALL(this, this, From, ApplyRecordedEvent, Type, Relation, From, To);
 
 	FDiplomacyLogEntry E;
 	E.Turn     = GetCurrentTurn();
@@ -458,6 +513,22 @@ void UDiplomacySubsystem::AddPlayerMessage(EDiplomacyMessageType Type, EHexFacti
 			? FText::Format(NSLOCTEXT("Diplomacy", "MsgFailByYou", "你拒绝了 {0} 的结盟提议"), FromName)
 			: FText::Format(NSLOCTEXT("Diplomacy", "MsgFailYou", "{0} 拒绝了你的结盟提议（或已超时）"), FromName);
 		break;
+	case EDiplomacyMessageType::CeasefireProposed:
+		// 一条类型覆盖收发两个方向，靠 From 是否玩家区分措辞。
+		Msg.Summary = (From == EHexFaction::Player)
+			? FText::Format(NSLOCTEXT("Diplomacy", "MsgCeasefireSent", "你向 {0} 提议停战"), ToName)
+			: FText::Format(NSLOCTEXT("Diplomacy", "MsgCeasefireRecv", "{0} 提议与你停战"), FromName);
+		break;
+	case EDiplomacyMessageType::CeasefireAccepted:
+		Msg.Summary = (To == EHexFaction::Player)
+			? FText::Format(NSLOCTEXT("Diplomacy", "MsgCeasefireAccByYou", "你接受了 {0} 的停战提议"), FromName)
+			: FText::Format(NSLOCTEXT("Diplomacy", "MsgCeasefireAccYou", "{0} 接受了你的停战提议"), FromName);
+		break;
+	case EDiplomacyMessageType::CeasefireFailed:
+		Msg.Summary = (To == EHexFaction::Player)
+			? FText::Format(NSLOCTEXT("Diplomacy", "MsgCeasefireFailByYou", "你拒绝了 {0} 的停战提议"), FromName)
+			: FText::Format(NSLOCTEXT("Diplomacy", "MsgCeasefireFailYou", "{0} 拒绝了你的停战提议（或已超时）"), FromName);
+		break;
 	case EDiplomacyMessageType::RelationChanged:
 	{
 		// From/To 在此即 A/B，二者之一必为玩家
@@ -471,6 +542,47 @@ void UDiplomacySubsystem::AddPlayerMessage(EDiplomacyMessageType Type, EHexFacti
 	default:
 		Msg.Summary = NSLOCTEXT("Diplomacy", "MsgUnknown", "外交消息");
 		break;
+	}
+
+	// 使者只挂在"对方来找玩家"的消息上：我方主动发出的提议不需要传话人。
+	// 没在 Class Defaults 配使者时，GetEnvoyForFaction 会回退成阵营名，UI 端不必判空。
+	if (From != EHexFaction::Player && To == EHexFaction::Player)
+	{
+		Msg.Envoy = GetEnvoyForFaction(From);
+
+		// 台词：使者自己配了 Line 就用，否则按提议类型取默认台词（ProposalDefaultLines）。
+		if (Msg.Envoy.Line.IsEmpty())
+		{
+			EDiplomacyProposalType ProposalType = EDiplomacyProposalType::Ally;
+			bool bHasProposalType = true;
+			switch (Type)
+			{
+			case EDiplomacyMessageType::ProposalReceived:
+			case EDiplomacyMessageType::ProposalSent:
+			case EDiplomacyMessageType::ProposalAccepted:
+			case EDiplomacyMessageType::ProposalFailed:
+				ProposalType = EDiplomacyProposalType::Ally;
+				break;
+			case EDiplomacyMessageType::CeasefireProposed:
+			case EDiplomacyMessageType::CeasefireAccepted:
+			case EDiplomacyMessageType::CeasefireFailed:
+				ProposalType = EDiplomacyProposalType::Ceasefire;
+				break;
+			default:
+				bHasProposalType = false;
+				break;
+			}
+			if (bHasProposalType)
+			{
+				if (const FText* DefaultLine = ProposalDefaultLines.Find(ProposalType))
+				{
+					Msg.Envoy.Line = *DefaultLine;
+				}
+			}
+		}
+
+		UE_LOG(LogVariantStrategy, Log, TEXT("[外交使者] %s（%s）来传话：%s"),
+			*Msg.Envoy.Name.ToString(), *GetFactionDisplayName(From).ToString(), *Msg.Summary.ToString());
 	}
 
 	MessageQueue.Add(Msg);
@@ -490,11 +602,13 @@ void UDiplomacySubsystem::HandleProposalSent(EHexFaction From, EHexFaction To, E
 {
 	if (From == EHexFaction::Player)
 	{
-		AddPlayerMessage(EDiplomacyMessageType::ProposalSent, From, To);
+		AddPlayerMessage(Type == EDiplomacyProposalType::Ceasefire
+			? EDiplomacyMessageType::CeasefireProposed : EDiplomacyMessageType::ProposalSent, From, To);
 	}
 	else if (To == EHexFaction::Player)
 	{
-		AddPlayerMessage(EDiplomacyMessageType::ProposalReceived, From, To);
+		AddPlayerMessage(Type == EDiplomacyProposalType::Ceasefire
+			? EDiplomacyMessageType::CeasefireProposed : EDiplomacyMessageType::ProposalReceived, From, To);
 	}
 	// 双方都非玩家（AI 互提）不记
 }
@@ -503,6 +617,12 @@ void UDiplomacySubsystem::HandleProposalResolved(EHexFaction From, EHexFaction T
 {
 	if (From != EHexFaction::Player && To != EHexFaction::Player)
 	{
+		return;
+	}
+	if (Type == EDiplomacyProposalType::Ceasefire)
+	{
+		AddPlayerMessage(bAccepted ? EDiplomacyMessageType::CeasefireAccepted
+		                           : EDiplomacyMessageType::CeasefireFailed, From, To);
 		return;
 	}
 	AddPlayerMessage(bAccepted ? EDiplomacyMessageType::ProposalAccepted
@@ -572,6 +692,9 @@ void UDiplomacySubsystem::SetAlly(EHexFaction A, EHexFaction B)
 	Allies.FindOrAdd(B).Add(A);
 	Enemies.FindOrAdd(A).Remove(B);
 	Enemies.FindOrAdd(B).Remove(A);
+	WarStartTurn.Remove(PairKey(A, B));   // 结盟即休战：这场仗到此为止
+	AddAttitude(A, B, AttitudeAlly);
+	AddAttitude(B, A, AttitudeAlly);
 	OnDiplomacyRelationChanged.Broadcast(A, B, EHexRelation::Allied);
 	SetRelationCooldown(A, B);   // 任意关系变化后进入冷却
 	AppendDiplomacyLog(EDiplomacyMessageType::RelationChanged, A, B, EHexRelation::Allied, true, FText::GetEmpty());
@@ -580,16 +703,33 @@ void UDiplomacySubsystem::SetAlly(EHexFaction A, EHexFaction B)
 void UDiplomacySubsystem::SetWar(EHexFaction A, EHexFaction B)
 {
 	if (A == B) return;
+	if (IsInCeasefire(A, B))
+	{
+		AppendDiplomacyLog(EDiplomacyMessageType::RelationChanged, A, B, EHexRelation::War, false,
+			FText::FromString(FString::Printf(TEXT("休战期内(剩%d)"), GetCeasefireRemaining(A, B))));
+		return;   // 休战期内禁止宣战（停战协议是硬的）
+	}
 	if (IsInRelationCooldown(A, B))
 	{
 		AppendDiplomacyLog(EDiplomacyMessageType::RelationChanged, A, B, EHexRelation::War, false,
 			FText::FromString(FString::Printf(TEXT("关系冷却(剩%d)"), GetRelationCooldownRemaining(A, B))));
 		return;   // 关系变更冷却中（宣战/断交后的一段时间），抑制反复横跳
 	}
+	const bool bWasAlly = AreAllied(A, B);   // 宣战前是盟友 = 背刺（态度与信誉都要记这一笔）
 	Enemies.FindOrAdd(A).Add(B);
 	Enemies.FindOrAdd(B).Add(A);
 	Allies.FindOrAdd(A).Remove(B);
 	Allies.FindOrAdd(B).Remove(A);
+	WarStartTurn.FindOrAdd(PairKey(A, B)) = GetCurrentTurn();  // 记开战回合，供 AI 判断"这仗打了多久"
+	AddAttitude(A, B, AttitudeWarDeclared);
+	AddAttitude(B, A, AttitudeWarReceived);
+	ShiftReliability(A, ReliabilityDeclareWar);
+	if (bWasAlly)
+	{
+		AddAttitude(A, B, AttitudeBetrayer);
+		AddAttitude(B, A, AttitudeBetrayed);
+		ShiftReliability(A, ReliabilityBetrayAlly);
+	}
 	SetAllyCooldown(A, B);       // 宣战 → 进入"不能再结盟"冷却
 	PurgeProposalsBetween(A, B); // 清掉双方间残留的结盟提议（内部按"作废"广播）
 	// 宣战单方面立即生效，不需要对方同意——这里只发通知，UI 据此提示"被宣战"。
@@ -607,15 +747,283 @@ void UDiplomacySubsystem::BreakRelation(EHexFaction A, EHexFaction B)
 			FText::FromString(FString::Printf(TEXT("关系冷却(剩%d)"), GetRelationCooldownRemaining(A, B))));
 		return;   // 关系变更冷却中，抑制反复横跳
 	}
+	const bool bWasAlly = AreAllied(A, B);   // 撕毁同盟 = 背刺，同样要记账
+	ApplyNeutralRelation(A, B);
+	if (bWasAlly)
+	{
+		AddAttitude(A, B, AttitudeBetrayer);
+		AddAttitude(B, A, AttitudeBetrayed);
+		ShiftReliability(A, ReliabilityBetrayAlly);
+	}
+	SetAllyCooldown(A, B);       // 断交 → 进入"不能再结盟"冷却
+	SetRelationCooldown(A, B);   // 任意关系变化后进入冷却
+	AppendDiplomacyLog(EDiplomacyMessageType::RelationChanged, A, B, EHexRelation::Neutral, true, FText::GetEmpty());
+}
+
+void UDiplomacySubsystem::ApplyNeutralRelation(EHexFaction A, EHexFaction B)
+{
 	Allies.FindOrAdd(A).Remove(B);
 	Allies.FindOrAdd(B).Remove(A);
 	Enemies.FindOrAdd(A).Remove(B);
 	Enemies.FindOrAdd(B).Remove(A);
-	SetAllyCooldown(A, B);       // 断交 → 进入"不能再结盟"冷却
-	PurgeProposalsBetween(A, B); // 清掉双方间残留的结盟提议（内部按"作废"广播）
+	WarStartTurn.Remove(PairKey(A, B));
+	PurgeProposalsBetween(A, B); // 关系一变，双方间残留的提议一律作废（内部按"作废"广播）
 	OnDiplomacyRelationChanged.Broadcast(A, B, EHexRelation::Neutral);
-	SetRelationCooldown(A, B);   // 任意关系变化后进入冷却
-	AppendDiplomacyLog(EDiplomacyMessageType::RelationChanged, A, B, EHexRelation::Neutral, true, FText::GetEmpty());
+}
+
+// —— 停战 ——
+
+void UDiplomacySubsystem::SetCeasefire(EHexFaction A, EHexFaction B)
+{
+	if (A == B) return;
+	const int64 Key = PairKey(A, B);
+	const int32 Until = GetCurrentTurn() + FMath::Max(0, CeasefireTurns);
+	int32& UntilRef = CeasefireUntil.FindOrAdd(Key);
+	UntilRef = FMath::Max(UntilRef, Until);   // 取较晚截止，避免重复停战把休战期刷短
+}
+
+bool UDiplomacySubsystem::IsInCeasefire(EHexFaction A, EHexFaction B) const
+{
+	if (A == B) return false;
+	if (const int32* Until = CeasefireUntil.Find(PairKey(A, B)))
+	{
+		return GetCurrentTurn() < *Until;
+	}
+	return false;
+}
+
+int32 UDiplomacySubsystem::GetCeasefireRemaining(EHexFaction A, EHexFaction B) const
+{
+	if (A == B) return 0;
+	if (const int32* Until = CeasefireUntil.Find(PairKey(A, B)))
+	{
+		return FMath::Max(0, *Until - GetCurrentTurn());
+	}
+	return 0;
+}
+
+int32 UDiplomacySubsystem::GetWarDuration(EHexFaction A, EHexFaction B) const
+{
+	if (A == B || !AreAtWar(A, B)) return 0;
+	if (const int32* Start = WarStartTurn.Find(PairKey(A, B)))
+	{
+		return FMath::Max(0, GetCurrentTurn() - *Start);
+	}
+	return 0;
+}
+
+// —— 态度 / 信誉 ——
+
+int64 UDiplomacySubsystem::DirKey(EHexFaction From, EHexFaction To)
+{
+	// 有序：A 对 B 与 B 对 A 是两个不同的键（态度有方向）。
+	return (static_cast<int64>(static_cast<int32>(From)) << 32) | static_cast<int64>(static_cast<int32>(To));
+}
+
+int32 UDiplomacySubsystem::GetAttitude(EHexFaction From, EHexFaction To) const
+{
+	if (From == To) return 100;
+	if (const int32* V = AttitudeByPair.Find(DirKey(From, To)))
+	{
+		return *V;
+	}
+	// 没记过账 → 按当前关系给基准。好处：开局配置的同盟/交战不用预先填 N² 张表。
+	if (AreAllied(From, To)) return AttitudeAlly;
+	if (IsHostileFaction(From, To)) return AttitudeWarReceived;
+	return 0;
+}
+
+EHexAttitudeLevel UDiplomacySubsystem::GetAttitudeLevel(EHexFaction From, EHexFaction To) const
+{
+	const int32 V = GetAttitude(From, To);
+	if (V <= -40) return EHexAttitudeLevel::Hostile;
+	if (V < -10)  return EHexAttitudeLevel::Cold;
+	if (V <= 10)  return EHexAttitudeLevel::Neutral;
+	if (V <= 40)  return EHexAttitudeLevel::Warm;
+	return EHexAttitudeLevel::Friendly;
+}
+
+int32 UDiplomacySubsystem::GetReliability(EHexFaction F) const
+{
+	if (const int32* V = Reliability.Find(F)) return *V;
+	return ReliabilityInitial;
+}
+
+void UDiplomacySubsystem::AddAttitude(EHexFaction From, EHexFaction To, int32 Delta)
+{
+	if (From == To || From == EHexFaction::None || To == EHexFaction::None) return;
+	// 从"当前值"起步（含关系基准），否则第一次记账会把基准丢掉。
+	AttitudeByPair.Add(DirKey(From, To), FMath::Clamp(GetAttitude(From, To) + Delta, -100, 100));
+}
+
+void UDiplomacySubsystem::ShiftReliability(EHexFaction F, int32 Delta)
+{
+	if (F == EHexFaction::None || F == EHexFaction::Neutral) return;
+	Reliability.Add(F, FMath::Clamp(GetReliability(F) + Delta, 0, 100));
+}
+
+bool UDiplomacySubsystem::HasSharedEnemy(EHexFaction A, EHexFaction B) const
+{
+	for (int32 i = 0; i < static_cast<int32>(EHexFaction::MAX); ++i)
+	{
+		const EHexFaction C = static_cast<EHexFaction>(i);
+		if (C == A || C == B || C == EHexFaction::Neutral) continue;
+		if (IsHostileFaction(A, C) && IsHostileFaction(B, C)) return true;
+	}
+	return false;
+}
+
+void UDiplomacySubsystem::UpdateAttitudesPerTurn()
+{
+	// ① 自然回落：态度朝 0 走一步（只动记过账的对，基准值不落库）。
+	if (AttitudeDriftPerTurn > 0)
+	{
+		for (TPair<int64, int32>& Pair : AttitudeByPair)
+		{
+			int32& V = Pair.Value;
+			V = (V > 0) ? FMath::Max(0, V - AttitudeDriftPerTurn)
+			            : FMath::Min(0, V + AttitudeDriftPerTurn);
+		}
+	}
+
+	// ② 共同敌人互加好感：这是"合纵"唯一的数值来源——打同一个人的自然越走越近。
+	//    先收集再改表：Add 可能新增键，边遍历边插会踩迭代器。
+	if (AttitudeSharedEnemy != 0)
+	{
+		TArray<TPair<EHexFaction, EHexFaction>> Pairs;
+		for (int32 i = 0; i < static_cast<int32>(EHexFaction::MAX); ++i)
+		{
+			for (int32 j = i + 1; j < static_cast<int32>(EHexFaction::MAX); ++j)
+			{
+				const EHexFaction A = static_cast<EHexFaction>(i);
+				const EHexFaction B = static_cast<EHexFaction>(j);
+				if (A == EHexFaction::Neutral || B == EHexFaction::Neutral) continue; // 中立方不参与外交
+				if (IsHostileFaction(A, B) || AreAllied(A, B)) continue;               // 已在打 / 已结盟，不用加
+				if (HasSharedEnemy(A, B)) Pairs.Emplace(A, B);
+			}
+		}
+		for (const TPair<EHexFaction, EHexFaction>& P : Pairs)
+		{
+			AddAttitude(P.Key, P.Value, AttitudeSharedEnemy);
+			AddAttitude(P.Value, P.Key, AttitudeSharedEnemy);
+		}
+	}
+
+	// ③ 信誉回升（守约的长期回报）。
+	if (ReliabilityRecoverPerTurn > 0)
+	{
+		for (TPair<EHexFaction, int32>& Pair : Reliability)
+		{
+			Pair.Value = FMath::Min(100, Pair.Value + ReliabilityRecoverPerTurn);
+		}
+	}
+}
+
+void UDiplomacySubsystem::ProposeCeasefire(EHexFaction From, EHexFaction To)
+{
+	if (From == To || From == EHexFaction::None || To == EHexFaction::None) return;
+	// 每个"发不出去"的分支都记原因，便于排查"AI 为什么没求成和"。
+	if (!IsFactionAlive(To))
+	{
+		AppendDiplomacyLog(EDiplomacyMessageType::CeasefireProposed, From, To, GetRelation(From, To), false,
+			NSLOCTEXT("Diplomacy", "LogCeaseTargetWiped", "目标已团灭"));
+		return;
+	}
+	if (!AreAtWar(From, To))
+	{
+		AppendDiplomacyLog(EDiplomacyMessageType::CeasefireProposed, From, To, GetRelation(From, To), false,
+			NSLOCTEXT("Diplomacy", "LogCeaseNotAtWar", "并未交战"));
+		return;
+	}
+	if (HasPendingCeasefireProposal(From, To))
+	{
+		AppendDiplomacyLog(EDiplomacyMessageType::CeasefireProposed, From, To, EHexRelation::War, false,
+			NSLOCTEXT("Diplomacy", "LogPendingExists", "已有待决提议"));
+		return;
+	}
+	if (IsInCeasefire(From, To))
+	{
+		AppendDiplomacyLog(EDiplomacyMessageType::CeasefireProposed, From, To, EHexRelation::War, false,
+			FText::FromString(FString::Printf(TEXT("休战期内(剩%d)"), GetCeasefireRemaining(From, To))));
+		return;
+	}
+	AddProposal(From, To, EDiplomacyProposalType::Ceasefire);
+	AppendDiplomacyLog(EDiplomacyMessageType::CeasefireProposed, From, To, EHexRelation::War, true, FText::GetEmpty());
+	OnDiplomacyProposalSent.Broadcast(From, To, EDiplomacyProposalType::Ceasefire);
+}
+
+void UDiplomacySubsystem::AcceptCeasefire(EHexFaction From, EHexFaction To)
+{
+	RemoveProposal(From, To, EDiplomacyProposalType::Ceasefire);
+	if (!AreAtWar(From, To))
+	{
+		AppendDiplomacyLog(EDiplomacyMessageType::CeasefireAccepted, From, To, GetRelation(From, To), false,
+			NSLOCTEXT("Diplomacy", "LogCeaseNotAtWar", "并未交战"));
+		OnDiplomacyProposalResolved.Broadcast(From, To, EDiplomacyProposalType::Ceasefire, false);
+		return;
+	}
+	// 求和永远允许：这里刻意不走 RelationCooldown（刚开战也要能谈），
+	// 也不设结盟冷却 —— 停战期内本来就谈得成同盟，那是对玩家/ AI 都更有意思的一条路。
+	ApplyNeutralRelation(From, To);
+	SetCeasefire(From, To);
+	AddAttitude(From, To, AttitudeCeasefire);      // 谈成过 = 底子变好，之后更容易结盟
+	AddAttitude(To, From, AttitudeCeasefire);
+	ShiftReliability(From, ReliabilityHonorCeasefire);
+	ShiftReliability(To, ReliabilityHonorCeasefire);
+	AppendDiplomacyLog(EDiplomacyMessageType::CeasefireAccepted, From, To, EHexRelation::Neutral, true, FText::GetEmpty());
+	OnDiplomacyProposalResolved.Broadcast(From, To, EDiplomacyProposalType::Ceasefire, true);
+}
+
+void UDiplomacySubsystem::RejectCeasefire(EHexFaction From, EHexFaction To)
+{
+	RemoveProposal(From, To, EDiplomacyProposalType::Ceasefire);
+	AddAttitude(From, To, AttitudeCeasefireRefused);   // 求和被拒 = 记一笔
+	AppendDiplomacyLog(EDiplomacyMessageType::CeasefireFailed, From, To, GetRelation(From, To), false,
+		NSLOCTEXT("Diplomacy", "LogRejected", "被对方拒绝"));
+	OnDiplomacyProposalResolved.Broadcast(From, To, EDiplomacyProposalType::Ceasefire, false);
+}
+
+bool UDiplomacySubsystem::HasPendingCeasefireProposal(EHexFaction From, EHexFaction To) const
+{
+	return HasPendingProposal(From, To, EDiplomacyProposalType::Ceasefire);
+}
+
+void UDiplomacySubsystem::ApplyRecordedEvent(EDiplomacyMessageType Type, EHexRelation Relation,
+                                             EHexFaction From, EHexFaction To)
+{
+	if (From == EHexFaction::None || To == EHexFaction::None)
+	{
+		return;
+	}
+
+	switch (Type)
+	{
+	case EDiplomacyMessageType::ProposalSent:
+		ProposeAlly(From, To);
+		break;
+	case EDiplomacyMessageType::ProposalAccepted:
+		AcceptAlly(From, To);
+		break;
+	case EDiplomacyMessageType::ProposalFailed:
+		RejectAlly(From, To);   // 拒绝 / 超时作废，都是"把待决项去掉"
+		break;
+	case EDiplomacyMessageType::RelationChanged:
+		if (Relation == EHexRelation::Allied)   { SetAlly(From, To); }
+		else if (Relation == EHexRelation::War) { SetWar(From, To); }
+		else                                    { BreakRelation(From, To); }
+		break;
+	case EDiplomacyMessageType::CeasefireProposed:
+		ProposeCeasefire(From, To);
+		break;
+	case EDiplomacyMessageType::CeasefireAccepted:
+		AcceptCeasefire(From, To);
+		break;
+	case EDiplomacyMessageType::CeasefireFailed:
+		RejectCeasefire(From, To);
+		break;
+	default:
+		break;   // ProposalReceived 等只是播报，不是要重演的动作
+	}
 }
 
 void UDiplomacySubsystem::ProposeAlly(EHexFaction From, EHexFaction To)
@@ -652,19 +1060,35 @@ void UDiplomacySubsystem::ProposeAlly(EHexFaction From, EHexFaction To)
 			FText::FromString(FString::Printf(TEXT("关系冷却(剩%d)"), GetRelationCooldownRemaining(From, To))));
 		return;
 	}
+	AddProposal(From, To, EDiplomacyProposalType::Ally);
+	AppendDiplomacyLog(EDiplomacyMessageType::ProposalSent, From, To, GetRelation(From, To), true, FText::GetEmpty());
+	// 通知 To 方弹窗：结盟必须 To 调 AcceptAlly 才生效，这里只是"有人来提了"。
+	OnDiplomacyProposalSent.Broadcast(From, To, EDiplomacyProposalType::Ally);
+}
+
+void UDiplomacySubsystem::AddProposal(EHexFaction From, EHexFaction To, EDiplomacyProposalType Type)
+{
 	FDiplomacyProposal P;
 	P.From = From;
 	P.To = To;
-	P.Type = EDiplomacyProposalType::Ally;
+	P.Type = Type;
 	// 答复期限：发出当回合 + 有效期（取不到回合系统时设为"永不过期"，避免误删）
 	P.ExpireTurn = (GetWorld() && GetWorld()->GetSubsystem<UTurnSubsystem>())
 		? (GetCurrentTurn() + ProposalValidTurns)
 		: TNumericLimits<int32>::Max();
-	// 写入目标阵营的收件箱（每阵营一份请求数组）
 	Inbox.FindOrAdd(To).Add(P);
-	AppendDiplomacyLog(EDiplomacyMessageType::ProposalSent, From, To, GetRelation(From, To), true, FText::GetEmpty());
-	// 通知 To 方弹窗：结盟必须 To 调 AcceptAlly 才生效，这里只是"有人来提了"。
-	OnDiplomacyProposalSent.Broadcast(From, To, P.Type);
+}
+
+void UDiplomacySubsystem::RemoveProposal(EHexFaction From, EHexFaction To, EDiplomacyProposalType Type)
+{
+	TArray<FDiplomacyProposal>* Box = Inbox.Find(To);
+	if (!Box) return;
+	// 必须按 Type 匹配：同一对阵营可能同时挂着结盟与停战两条提议，别一删全删。
+	Box->RemoveAll([&](const FDiplomacyProposal& P)
+	{
+		return P.From == From && P.To == To && P.Type == Type;
+	});
+	if (Box->Num() == 0) Inbox.Remove(To);
 }
 
 TArray<FDiplomacyProposal> UDiplomacySubsystem::GetProposalsTo(EHexFaction To) const
@@ -676,14 +1100,8 @@ TArray<FDiplomacyProposal> UDiplomacySubsystem::GetProposalsTo(EHexFaction To) c
 
 void UDiplomacySubsystem::AcceptAlly(EHexFaction From, EHexFaction To)
 {
-	// 先从 To 的收件箱移除这条提议
-	if (TArray<FDiplomacyProposal>* Box = Inbox.Find(To))
-	{
-		Box->RemoveAll([&](const FDiplomacyProposal& P)
-		{
-			return P.From == From && P.To == To;
-		});
-	}
+	// 先从 To 的收件箱移除这条提议（只摘结盟那条，停战提议不能顺带吃掉）
+	RemoveProposal(From, To, EDiplomacyProposalType::Ally);
 	// 断交/宣战冷却期内（含关系变更冷却）：只移除不结盟（拒绝重修旧好）
 	if (IsInAllyCooldown(From, To) || IsInRelationCooldown(From, To))
 	{
@@ -699,14 +1117,8 @@ void UDiplomacySubsystem::AcceptAlly(EHexFaction From, EHexFaction To)
 
 void UDiplomacySubsystem::RejectAlly(EHexFaction From, EHexFaction To)
 {
-	// 从 To 的收件箱移除这条提议（拒绝 = 丢弃）
-	if (TArray<FDiplomacyProposal>* Box = Inbox.Find(To))
-	{
-		Box->RemoveAll([&](const FDiplomacyProposal& P)
-		{
-			return P.From == From && P.To == To;
-		});
-	}
+	// 从 To 的收件箱移除这条提议（拒绝 = 丢弃；只摘结盟那条）
+	RemoveProposal(From, To, EDiplomacyProposalType::Ally);
 	// 拒绝 = 提议作废（bAccepted=false），通知 UI 收掉弹窗
 	AppendDiplomacyLog(EDiplomacyMessageType::ProposalFailed, From, To, GetRelation(From, To), false,
 		NSLOCTEXT("Diplomacy", "LogRejected", "被对方拒绝"));
@@ -715,11 +1127,16 @@ void UDiplomacySubsystem::RejectAlly(EHexFaction From, EHexFaction To)
 
 bool UDiplomacySubsystem::HasPendingAllyProposal(EHexFaction From, EHexFaction To) const
 {
+	return HasPendingProposal(From, To, EDiplomacyProposalType::Ally);
+}
+
+bool UDiplomacySubsystem::HasPendingProposal(EHexFaction From, EHexFaction To, EDiplomacyProposalType Type) const
+{
 	if (const TArray<FDiplomacyProposal>* Box = Inbox.Find(To))
 	{
 		for (const FDiplomacyProposal& P : *Box)
 		{
-			if (P.Type == EDiplomacyProposalType::Ally && P.From == From && P.To == To)
+			if (P.Type == Type && P.From == From && P.To == To)
 			{
 				return true;
 			}
@@ -756,6 +1173,9 @@ bool UDiplomacySubsystem::IsHostileFaction(EHexFaction A, EHexFaction B) const
 	if (A == B) return false;
 	if (A == EHexFaction::Neutral || B == EHexFaction::Neutral) return false;
 	if (AreAllied(A, B)) return false;
+	// 休战期内强制非敌对：即便 DefaultRelation 是 War（群雄混战配置）也不能打，
+	// 否则"停战"在混战配置下等于没停。
+	if (IsInCeasefire(A, B)) return false;
 	if (AreAtWar(A, B))  return true;
 	// 没明示关系的阵营对，按开局默认配置处理（默认 Neutral=互不侵犯，不再默认群雄混战）。
 	return DefaultRelation == EHexInitialRelation::War;
@@ -777,6 +1197,8 @@ void UDiplomacySubsystem::ApplyDefaultConfig()
 			// 双向入交战表。
 			Enemies.FindOrAdd(R.A).Add(R.B);
 			Enemies.FindOrAdd(R.B).Add(R.A);
+			// 开局就打的仗，起始回合记 0：GetWarDuration 才不会把"开战已久"读成 0。
+			WarStartTurn.FindOrAdd(PairKey(R.A, R.B)) = 0;
 			break;
 		case EHexInitialRelation::Neutral:
 		default:
@@ -794,5 +1216,9 @@ void UDiplomacySubsystem::ResetDiplomacy()
 	MessageQueue.Empty();        // 消息队列随整局清空
 	AllyCooldownUntil.Empty();   // 一并清空冷却，避免 PIE 重开后残留旧冷却
 	RelationCooldownUntil.Empty();
+	CeasefireUntil.Empty();
+	WarStartTurn.Empty();
+	AttitudeByPair.Empty();
+	Reliability.Empty();
 	DiplomacyLog.Empty();        // 事件流随整局清空，避免 PIE 重开后残留上一局日志
 }

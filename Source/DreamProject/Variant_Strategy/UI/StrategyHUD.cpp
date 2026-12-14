@@ -4,6 +4,7 @@
 #include "StrategyHUD.h"
 #include "StrategyUI.h"
 #include "StrategyToastLayer.h"
+#include "EnvoyNotice.h"
 
 #include "CanvasItem.h"          // FCanvasTileItem / FCanvasTextItem（右下角信息条：底衬 + 描边文字）
 #include "Engine/Canvas.h"       // UCanvas（ClipX / ClipY / StrLen）
@@ -29,8 +30,21 @@ void AStrategyHUD::BeginPlay()
 
 	UIWidget->AddToViewport(0);
 
-	// 外交 Toast 层：独立叠在主 UI 之上（ZOrder 10），不污染任何游戏界面
-	if (ToastLayerClass)
+	// 外交使者图标栏（新）：右侧常驻图标 → 点开大卡。独立叠在主 UI 之上，ZOrder 11。
+	bool bEnvoyMounted = false;
+	if (bEnableEnvoyNotice)
+	{
+		UClass* EnvoyClass = EnvoyNoticeLayerClass ? EnvoyNoticeLayerClass.Get() : UEnvoyNoticeLayer::StaticClass();
+		if (UEnvoyNoticeLayer* EnvoyLayer = CreateWidget<UEnvoyNoticeLayer>(GetOwningPlayerController(), EnvoyClass))
+		{
+			EnvoyLayer->AddToViewport(11);
+			bEnvoyMounted = true;
+		}
+	}
+
+	// 旧外交 Toast 层：使者图标栏接管"待决策提议"后不再创建，否则同一件事会提示两次。
+	// 回退：把 bEnableEnvoyNotice 取消勾选，这里就会照旧挂载 WBP_ToastLayer。
+	if (!bEnvoyMounted && ToastLayerClass)
 	{
 		if (UStrategyToastLayer* ToastLayer = CreateWidget<UStrategyToastLayer>(GetOwningPlayerController(), ToastLayerClass))
 		{

@@ -51,8 +51,9 @@ struct FHexRelationRule
 UENUM(BlueprintType)
 enum class EDiplomacyProposalType : uint8
 {
-	Ally UMETA(DisplayName = "结盟提议"),
-	// 未来可扩展：NonAggression / Ceasefire / Vassal...
+	Ally     UMETA(DisplayName = "结盟提议"),
+	Ceasefire UMETA(DisplayName = "停战提议"),
+	// 未来可扩展：NonAggression / Vassal...
 };
 
 // 一条待决外交提议（由 From 发给 To）。真正生效需 To 接受。
@@ -76,6 +77,17 @@ struct FDiplomacyProposal
 	int32 ExpireTurn = 0;
 };
 
+// 态度档位（由 Attitude 数值派生，只用于显示与 AI 粗判；要精确值用 GetAttitude）。
+UENUM(BlueprintType)
+enum class EHexAttitudeLevel : uint8
+{
+	Hostile  UMETA(DisplayName = "敌视"),
+	Cold     UMETA(DisplayName = "冷淡"),
+	Neutral  UMETA(DisplayName = "中立"),
+	Warm     UMETA(DisplayName = "友好"),
+	Friendly UMETA(DisplayName = "亲密"),
+};
+
 // 外交消息类型（消息队列 / 通知中心用）。只记录与玩家相关的事件。
 UENUM(BlueprintType)
 enum class EDiplomacyMessageType : uint8
@@ -84,7 +96,30 @@ enum class EDiplomacyMessageType : uint8
 	ProposalSent     UMETA(DisplayName = "发出结盟提议"),
 	ProposalAccepted UMETA(DisplayName = "结盟被接受"),
 	ProposalFailed   UMETA(DisplayName = "结盟未达成"),   // 拒绝 / 超时作废
+	CeasefireProposed UMETA(DisplayName = "发出停战提议"),
+	CeasefireAccepted UMETA(DisplayName = "停战达成"),
+	CeasefireFailed   UMETA(DisplayName = "停战未达成"),  // 拒绝 / 超时作废
 	RelationChanged  UMETA(DisplayName = "关系变化"),
+};
+
+// 外交使者：替某个阵营来传话的人。纯数据，不是 AI 实体，也不参与任何规则判定。
+// 只用于 UI 显示（图标首字 / 阵营底色 / 开场白）；未配置时回退为阵营名。
+USTRUCT(BlueprintType)
+struct FHexEnvoy
+{
+	GENERATED_BODY()
+
+	// 使者姓名（如"张松"）。为空则回退为阵营显示名。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Envoy")
+	FText Name;
+
+	// 所属阵营（图标/头像底色用）。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Envoy")
+	EHexFaction Faction = EHexFaction::None;
+
+	// 开场白（"我家主公愿与将军共谋大事。"）。为空则由 UI 按消息类型取默认台词。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Envoy")
+	FText Line;
 };
 
 // 一条外交消息（通知中心 / 消息队列元素）。
@@ -119,6 +154,10 @@ struct FDiplomacyMessage
 	// 预生成的显示文本（构造时填好，UI 直接显示）。
 	UPROPERTY(BlueprintReadOnly, Category = "Diplomacy")
 	FText Summary;
+
+	// 传话的使者（"对方来找玩家"的消息才有值；我方主动发出的为空）。
+	UPROPERTY(BlueprintReadOnly, Category = "Diplomacy")
+	FHexEnvoy Envoy;
 };
 
 // 一条外交事件流条目（调试用的**全量**日志）。
@@ -217,9 +256,105 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Diplomacy")
 	void SetWar(EHexFaction A, EHexFaction B);
 
-	// 断交：双向移出盟友与交战集合，回到默认中立（群雄混战）态。
+	// 断交：双向移出盟友与交战集合，回到默认中立（互不侵犯）态。
 	UFUNCTION(BlueprintCallable, Category = "Diplomacy")
 	void BreakRelation(EHexFaction A, EHexFaction B);
+
+	// —— 停战（结束战争 + 休战期）——
+	// 战争必须有出口：没有停战，AI 只能一路打到团灭（滚雪球）。停战只用于"交战 → 中立"，
+	// 并附带 N 回合休战期；与 BreakRelation 的区别是它不走关系冷却（求和永远允许）且不设结盟冷却。
+	// From 请求与 To 停止战争（需 To 调 AcceptCeasefire 才生效）。
+	UFUNCTION(BlueprintCallable, Category = "Diplomacy")
+	void ProposeCeasefire(EHexFaction From, EHexFaction To);
+
+	// To 接受停战提议：结束交战、双方进入休战期。
+	UFUNCTION(BlueprintCallable, Category = "Diplomacy")
+	void AcceptCeasefire(EHexFaction From, EHexFaction To);
+
+	// To 拒绝停战提议：只摘掉待决项，战争继续。
+	UFUNCTION(BlueprintCallable, Category = "Diplomacy")
+	void RejectCeasefire(EHexFaction From, EHexFaction To);
+
+	// 休战期长度（回合）：期内双方强制非敌对，且禁止宣战。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy")
+	int32 CeasefireTurns = 5;
+
+	// 该对阵营是否处于休战期（AI 决策 / UI 倒计时用）。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy")
+	bool IsInCeasefire(EHexFaction A, EHexFaction B) const;
+
+	// 休战期剩余回合数（不在休战期返回 0）。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy")
+	int32 GetCeasefireRemaining(EHexFaction A, EHexFaction B) const;
+
+	// 是否已有 From→To 的待决停战提议（避免重复提交）。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy")
+	bool HasPendingCeasefireProposal(EHexFaction From, EHexFaction To) const;
+
+	// 这场仗已经打了多少回合（未交战返回 0）。AI 判断"该不该求和"的主要输入。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy")
+	int32 GetWarDuration(EHexFaction A, EHexFaction B) const;
+
+	// —— 态度 / 信誉（"关系为什么是这样"的记忆层）——
+	// 关系(Allied/War/Neutral)是**状态**；态度是**有方向的记忆**（From 怎么看 To），信誉是**别人对你的信任**。
+	// 两者都不是 AI 直接改的：由宣战 / 结盟 / 背刺 / 停战等事件自动记账，AI 只读（这样 AI 不必自己维护一致性）。
+
+	// From 对 To 的态度，-100..100。未记过账时按当前关系给基准值（交战 -55 / 同盟 +50 / 中立 0）。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy|Attitude")
+	int32 GetAttitude(EHexFaction From, EHexFaction To) const;
+
+	// 态度档位（敌视 / 冷淡 / 中立 / 友好 / 亲密），UI 与 AI 粗判用。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy|Attitude")
+	EHexAttitudeLevel GetAttitudeLevel(EHexFaction From, EHexFaction To) const;
+
+	// 阵营信誉 0..100（默认 ReliabilityInitial）：撕约 / 背刺扣、守约慢慢回。
+	// 用途：别人与你签约的意愿系数（AI 侧自行乘），也用于 UI 显示"这个阵营靠不靠得住"。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy|Attitude")
+	int32 GetReliability(EHexFaction F) const;
+
+	// 手动加减态度（剧情事件 / 赠礼 / 测试用）；常规记账由外交事件自动完成。
+	UFUNCTION(BlueprintCallable, Category = "Diplomacy|Attitude")
+	void AddAttitude(EHexFaction From, EHexFaction To, int32 Delta);
+
+	// —— 态度记账旋钮（数值只住一处：Config/GameConfig.ini 的 [DiplomacySubsystem] 段）——
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeWarDeclared = -35;      // 我方对"被我宣战者"的态度
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeWarReceived = -55;      // 被宣战后，我方对宣战者的态度（记仇更重）
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeAlly = 50;              // 结盟互加
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeBetrayed = -60;         // 被盟友背刺（受害方对背叛方）
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeBetrayer = -15;         // 背叛方对受害方（心虚+嫌隙）
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeCeasefire = 15;         // 停战达成，双方互加
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeCeasefireRefused = -10; // 提议方对"拒绝求和"的一方
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeSharedEnemy = 2;        // 每回合：有共同敌人的阵营互加（合纵连横的数值来源）
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 AttitudeDriftPerTurn = 1;       // 每回合态度朝 0 回落（避免永久极值/记仇记到世界末日）
+
+	// —— 信誉旋钮 ——
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 ReliabilityInitial = 60;        // 新阵营的初始信誉
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 ReliabilityBetrayAlly = -30;    // 撕毁同盟/背刺
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 ReliabilityDeclareWar = -10;    // 主动宣战
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 ReliabilityHonorCeasefire = 5;  // 接受停战（守信）
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Attitude")
+	int32 ReliabilityRecoverPerTurn = 1;  // 每回合自然回升
+
+	/**
+	 * 回放入口：把记录下来的外交事件按原语义再执行一次（事件类型 + 关系决定调哪个函数）。
+	 * 为什么不直接记 SetAlly/SetWar：外交的唯一收口在事件流（AppendDiplomacyLog），
+	 * 那里只知道"发生了什么事件"，由本函数负责把它翻译回对应的动作 —— 翻译逻辑留在业务侧。
+	 */
+	UFUNCTION()
+	void ApplyRecordedEvent(EDiplomacyMessageType Type, EHexRelation Relation, EHexFaction From, EHexFaction To);
 
 	// —— 结盟提议（请求 / 应答）——
 	// 结盟不是单方面宣布：From 发 ProposeAlly，真正结盟要等 To 在自己的回合 AcceptAlly 拍板。
@@ -313,6 +448,19 @@ public:
 	// 阵营显示名文本（UI 用）。
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy|Visual")
 	FText GetFactionDisplayName(EHexFaction F) const;
+
+	// —— 外交使者（纯显示配置，不参与任何规则判定）——
+	// 阵营 -> 使者。蓝图 Class Defaults 里手填；没填的阵营回退为"阵营名"。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Envoy")
+	TMap<EHexFaction, FHexEnvoy> FactionEnvoys;
+
+	// 按提议类型取默认开场白（使者未填 Line 时用）。
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Diplomacy|Envoy")
+	TMap<EDiplomacyProposalType, FText> ProposalDefaultLines;
+
+	// 取某阵营的使者：未配置则返回只带阵营名的占位值（Faction 一定填，Name 一定非空）。
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "Diplomacy|Envoy")
+	FHexEnvoy GetEnvoyForFaction(EHexFaction F) const;
 
 	// —— 外交消息队列（通知中心；只记录与玩家相关的事件）——
 	UPROPERTY(BlueprintReadOnly, Category = "Diplomacy|Messages")
@@ -472,6 +620,31 @@ private:
 	// 关系变更冷却：无序阵营对 -> 冷却截止回合（任意关系变化后的一段时间）。
 	TMap<int64, int32> RelationCooldownUntil;
 
+	// 休战期：无序阵营对 -> 截止回合（当前回合 < 截止 即处于休战期）。
+	TMap<int64, int32> CeasefireUntil;
+
+	// 交战起始回合：无序阵营对 -> 回合（GetWarDuration 用；未交战即无此键）。
+	TMap<int64, int32> WarStartTurn;
+
+	// 态度：**有序**阵营对(A 对 B) -> -100..100。只有被事件改过的对才在这里，
+	// 没记过账的按 GetAttitude 的关系基准值给 —— 省掉 N² 的初始化，也不会出现"初始态度表"两处真相。
+	TMap<int64, int32> AttitudeByPair;
+
+	// 信誉：阵营 -> 0..100（不在表里 = ReliabilityInitial）。
+	TMap<EHexFaction, int32> Reliability;
+
+	// 有序对键（A 对 B ≠ B 对 A，态度是有方向的）。
+	static int64 DirKey(EHexFaction From, EHexFaction To);
+
+	// 加减信誉（钳在 0..100）。
+	void ShiftReliability(EHexFaction F, int32 Delta);
+
+	// 过回合：态度朝 0 回落 + 共同敌人互加好感 + 信誉回升。纯整数运算，无随机，回放可复现。
+	void UpdateAttitudesPerTurn();
+
+	// A、B 是否有共同的交战对象（合纵的判据）。
+	bool HasSharedEnemy(EHexFaction A, EHexFaction B) const;
+
 	// 无序阵营对的标准键（Min/Max 组合，A-B 与 B-A 同一键）。
 	static int64 PairKey(EHexFaction A, EHexFaction B);
 
@@ -481,8 +654,24 @@ private:
 	// 设置/刷新一对阵营的"关系变更冷却"截止回合。
 	void SetRelationCooldown(EHexFaction A, EHexFaction B);
 
-	// 清除两阵营之间残留的结盟提议（宣战/断交时调用，避免旧提议被冷却外接受）。
+	// 清除两阵营之间残留的提议（宣战/断交时调用，避免旧提议被冷却外接受）。
 	void PurgeProposalsBetween(EHexFaction A, EHexFaction B);
+
+	// 把一条提议写进 To 的收件箱（期限 = 当前回合 + ProposalValidTurns）。
+	void AddProposal(EHexFaction From, EHexFaction To, EDiplomacyProposalType Type);
+
+	// 从 To 的收件箱摘掉一条 (From→To, Type) 提议（按类型匹配，别误删另一种提议）。
+	void RemoveProposal(EHexFaction From, EHexFaction To, EDiplomacyProposalType Type);
+
+	// 是否已有 From→To 的某类待决提议（Ally / Ceasefire 共用）。
+	bool HasPendingProposal(EHexFaction From, EHexFaction To, EDiplomacyProposalType Type) const;
+
+	// 把一对阵营落成中立（清盟友/交战表、作废旧提议、广播关系变化）。停战与断交共用。
+	// 不在这里设冷却：两条路径对冷却的处理不同，由调用方各自决定。
+	void ApplyNeutralRelation(EHexFaction A, EHexFaction B);
+
+	// 设置/刷新一对阵营的休战期（取较晚截止，避免被重复停战刷短）。
+	void SetCeasefire(EHexFaction A, EHexFaction B);
 
 	// 内部：把一条"与玩家相关"的消息入队、限制长度并广播变化。非玩家相关直接忽略。
 	void AddPlayerMessage(EDiplomacyMessageType Type, EHexFaction From, EHexFaction To,
