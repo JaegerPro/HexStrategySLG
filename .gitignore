@@ -68,3 +68,15 @@ ehthumbs.db
 # ---- AI 协作工具的本地记忆 / 临时文件 ----
 .workbuddy/
 Temp.txt
+
+# ---- 验收脚本：Saved/ 默认忽略，但 runcmd 下的正式脚本要入库 ----
+# 规则顺序有讲究：先放行 Saved/ 本身，再排除其内容，然后只放行 runcmd 顶层脚本。
+!Saved/
+Saved/*
+!Saved/runcmd/
+Saved/runcmd/*
+!Saved/runcmd/*.ps1
+!Saved/runcmd/*.cmd
+!Saved/runcmd/*.txt
+Saved/runcmd/_tmp_*
+Saved/runcmd/run_long_*.cmd

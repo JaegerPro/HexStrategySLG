@@ -1,0 +1,15 @@
+# comments.rule - the contract comments.ps1 enforces. key = value, # starts a comment.
+# Edit the numbers here, not the script. Tighten one step after each cleanup round.
+maxBannerLines = 5
+maxBlockLines  = 3
+maxLineChars   = 90
+maxFnCmtPct    = 25
+maxHeaderPct   = 35
+maxCppPct      = 20
+minFileLines   = 50
+# UHT copies the comment above UPROPERTY into the hover tooltip: 1 line = 1 line of hover text.
+maxVarCmtLines = 1
+check.MEASURED = on
+check.STORY    = on
+check.WHY      = on
+moveHistory    = on
