@@ -1,4 +1,4 @@
-# TOWER LAYERS - "who lives on which floor" (bottom = 1, top = 6)
+﻿# TOWER LAYERS - "who lives on which floor" (bottom = 1, top = 6)
 #
 # RULE (the only rule): a file may only include files on its OWN floor or LOWER.
 #   An include that points UP is a "tower breach" and must be either fixed or
@@ -18,6 +18,7 @@
 
 DEFAULT 1 Core
 DEFAULT 1 FunctionLibrary
+DEFAULT 1 Data
 DEFAULT 2 Entity
 DEFAULT 3 SubSystem
 DEFAULT 4 SubSystem/EnemyAI
@@ -26,32 +27,14 @@ DEFAULT 5 UI
 
 # ---- explicit exceptions (things whose floor is not their folder) ----
 1 HexAction.h                       # pure data struct (EHexActionType / FHexAction)
-4 HexCommand.h
-4 HexCommand.cpp
-4 HexCommandOrder.h
-4 HexCommandOrder.cpp
-4 HexCommandAbortMission.h
-4 HexCommandAbortMission.cpp
-4 HexCommandIssueUnit.h
-4 HexCommandIssueUnit.cpp
-4 HexCommandConscript.h
-4 HexCommandConscript.cpp
-4 HexCommandBuild.h
-4 HexCommandBuild.cpp
-4 HexCommandDiplomacy.h
-4 HexCommandDiplomacy.cpp
 4 HexCommandIO.h
 4 HexCommandIO.cpp
 4 HexCommandRecorderSubsystem.h
 4 HexCommandRecorderSubsystem.cpp
 4 HexCommandPlayerSubsystem.h
 4 HexCommandPlayerSubsystem.cpp
-4 HexCommandLegacyRead.h
-4 HexCommandLegacyRead.cpp
-4 HexCommandSetPolicy.h
-4 HexCommandSetPolicy.cpp
-4 HexCommandOccupyRegion.h
-4 HexCommandOccupyRegion.cpp
+4 HexCommandCall.h
+4 HexCommandCall.cpp
 4 HexActionLogSubsystem.h
 4 HexActionLogSubsystem.cpp
 4 HexOperationLog.h

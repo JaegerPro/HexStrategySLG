@@ -54,6 +54,9 @@
 ## 待办 / 依赖
 - [ ] `EHexOrderMode`（MarchAvoid/Engage）尚未被决策消费——`ResolveMoveDestination` 目前只按 `CurrentMission.Type` 分支，见 `Army.contract.md` Step17 收尾。
 - [ ] `EnemyAIAction_Diplomacy` 与 `DiplomacySubsystem` 的接入深度待实跑验证。
+- [ ] 外交已提供停战能力（`ProposeCeasefire` / `AcceptCeasefire` / `IsInCeasefire` / `GetWarDuration`），但 AI 侧还没有人会用它：
+      缺 `EnemyAIAction_Ceasefire`（打分：开战回合数 × 战损比 × 战线数 → 主动求和）与 `_ConsiderCeasefire`（应答方）。
+      另需 `EnemyAIActionDeclareWar` 在休战期内跳过目标（否则会每回合尝试失败刷事件流）。
 
 ## 变更记录
 - 2026-09-08 新建契约。此前本模块（16 个文件，占 SubSystem 近半）无任何契约、未登记 `MODULE_INDEX`、未进所有权表，本次补齐。

@@ -31,6 +31,7 @@
 | 军队模块 agent | `Entity/HexSoldier.*`, `Entity/TroopVisualComponent.*`，及待建 `Entity/HexArmy.*` / `SubSystem/ArmySubsystem.*` | 士兵/单位（移动、战斗、血量、回合重置、编组）+ 小兵视觉表现。见 `contracts/Army.contract.md` |
 | 高光模块 agent | `SubSystem/HighlightSubsystem.*` | 高光展示器（World 级，唯一写 HISM 槽1） |
 | 消息模块 agent | `SubSystem/MessageSubsystem.*`, `UI/MessageLogWidget.*` | 全局消息中心（收/存/发 + 外交桥接）与右下角播报条。见 `contracts/MessageSubsystem.contract.md` |
+| 记录/回放 agent | `SubSystem/Record/*`（**不含** `MessageSubsystem.*`） | 指令谱（录制 / 回放）+ 棋谱 / 状态指纹。新功能接入入口是 `HexCommandCall.h` 的 `HEX_REPLAY_CALL`，一律不改本模块。见 `contracts/Record.contract.md` |
 | 函数库模块 agent | `FunctionLibrary/*` | 蓝图函数库（如 HexMathLibrary） |
 | UI 模块 agent | `UI/*`（Widget 与 `HexBillboardRenderer.*`）+ `SubSystem/UIManagerSubsystem.*`（层级 UI 栈：是子系统故放 `SubSystem/`，仍归本 agent） | 界面层。见 `contracts/UIManagerSubsystem.contract.md` |
 | **架构守护者 / 用户（只读！）** | `Core/HexGridManager.*`, `Core/StrategyGameMode.*`, `Core/StrategyPawn.*`, `Core/StrategyPlayerController.*`, `Core/VariantStrategyLog.*` | 共享基类 / 玩家层 / 总装入口 / 统一日志分类 |

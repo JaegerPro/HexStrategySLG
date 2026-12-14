@@ -66,14 +66,17 @@
 ### UDiplomacySubsystem（外交，World 级）
 - 关系：`[Callable] SetAlly / SetWar / BreakRelation / ResetDiplomacy`
 - 结盟提议（须对方接受）：`[Callable] ProposeAlly / AcceptAlly / RejectAlly / ExpireProposals`
+- 停战（结束战争 + 休战期）：`[Callable] ProposeCeasefire / AcceptCeasefire / RejectCeasefire`；`[Pure] IsInCeasefire / GetCeasefireRemaining / HasPendingCeasefireProposal / GetWarDuration`
 - `[Pure] GetRelation / AreAllied / AreAtWar / IsHostileFaction / HasPendingAllyProposal / GetProposalsTo / GetRelations / GetFactionRelationsSummary / IsFactionAlive`
+- 态度 / 信誉（AI 决策输入，事件自动记账，AI 只读）：`[Pure] GetAttitude / GetAttitudeLevel / GetReliability`；`[Callable] AddAttitude`
 - 冷却：`[Pure] IsInAllyCooldown / IsInRelationCooldown / GetRelationCooldownRemaining`
 - 阵营视觉（UI 与染色统一来源）：`[Pure] GetFactionColor / GetFactionPaletteIndex / GetFactionDisplayName`
 - 消息（仅玩家相关）：`[Pure] GetMessages / GetUnreadMessageCount`；`[Callable] MarkMessageRead / DismissMessage / ClearMessages`
 - 事件流（调试全量含 AI）：`[Pure] GetDiplomacyLogLast / GetDiplomacyLogText`；`[Callable] AppendDiplomacyLog / ClearDiplomacyLog`
 - `[Assignable] OnDiplomacyProposalSent / OnDiplomacyProposalResolved / OnDiplomacyRelationChanged / OnDiplomacyMessagesChanged / OnDiplomacyMessageAdded / OnDiplomacyLogChanged`
-- 枚举：`EHexRelation{Neutral,Allied,War}`、`EDiplomacyProposalType{Ally}`、`EDiplomacyMessageType`
-- 属性：`ProposalValidTurns(2)`、`AllyCooldownTurns(3)`、`RelationCooldownTurns(5)`、`DefaultRelation`、`InitialRelations`、`FactionPalette`、`MaxDiplomacyLog(200)`
+- 枚举：`EHexRelation{Neutral,Allied,War}`、`EDiplomacyProposalType{Ally,Ceasefire}`、`EDiplomacyMessageType`
+- 属性：`ProposalValidTurns(2)`、`AllyCooldownTurns(3)`、`RelationCooldownTurns(5)`、`CeasefireTurns(5)`、`DefaultRelation`、`InitialRelations`、`FactionPalette`、`MaxDiplomacyLog(200)`
+- 态度/信誉旋钮：`Attitude*` / `Reliability*`（住 `Config/GameConfig.ini` 的 `[DiplomacySubsystem]` 段，改完要重启编辑器）
 - ⚠️ `EHexRelation::Neutral`（关系）≠ `EHexFaction::Neutral`（中立方阵营），勿混。详见 `contracts/DiplomacySubsystem.contract.md`
 
 ### UMessageSubsystem（全局消息中心，World 级）
@@ -98,6 +101,15 @@
 - 共享查询见 `SubSystem/EnemyAI/EnemyAIQueries.h`（`EnemyAI` 命名空间 free function，**非 UFUNCTION、蓝图不可见**）
 - 势场（2026-10-19）：`FieldMode`(0=旧行为/1=读场) + `FieldThreatRatio` + `GetInfluenceField()`；`Hex.AI.Field <0|1> [比]` 控制台开关。场里 `HostileThreat` 只累计敌对阵营（盟友不计）
 - ⚠️ 分帧执行 + 士兵对象池是为解决"同帧 spawn 大量士兵卡死"，**勿回退成同步循环**。详见 `contracts/EnemyAI.contract.md`
+
+### Record（指令谱 / 棋谱 / 回放，World 级）
+- **新功能接入只有一句**：`HEX_REPLAY_CALL(World, 目标, 发起阵营, 函数名, 参数...)`（`SubSystem/Record/HexCommandCall.h`）。前提：入口标 `UFUNCTION`、参数只收简单值（整数/浮点/布尔/字符串/名字/坐标/纯数据 USTRUCT）。
+- ⚠️ **发起阵营是必填项**（回放器只喂 `Player` 发起的指令；子系统目标没有阵营可推断，漏了就等于玩家操作不重演 —— 2026-10-20 修过一次）。
+- `UHexCommandCall`（通用指令）：`TargetClass + FunctionName + Args(FHexArg[])`；回放按类路径/坐标找目标 → 按名字找函数 → 填参 → `ProcessEvent`。⚠️ 改入口函数名 = 旧回放文件作废。
+- `UHexCommandRecorderSubsystem`：`[Pure] GetCommandCount / GetCurrentFilePath / IsRecording`，属性 `bAutoRecord(true)`；每大回合落盘一次（`Saved/Replay/commands_*.replay`）。
+- `UHexCommandPlayerSubsystem`：`[Callable] BeginPlayback / StopPlayback`、`[Pure] IsPlaying / GetStatusText`；按 (大回合, 小回合) 到点喂回。
+- `UHexActionLogSubsystem`（棋谱/状态指纹/自动跑局）：`[Callable] BeginReplay / LogStateHash / ClearActions / DumpToLog`、`[Pure] GetActionCount / GetActionsCopy`；驱动标注 `PushDriver / PopDriver / SetDriver`；属性 `bAutoDumpAtTurnEnd / bLogStateHashPerSubTurn / bCaptureCallstack`。
+- 旧指令族已于 2026-10-19 全部删除（现在只有 `UHexCommandCall` 一种指令）：**旧 .replay 里这些类型读不回来**（Warning 跳过），要重演需按新格式重录。详见 `contracts/Record.contract.md`
 
 ---
 
