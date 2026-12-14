@@ -10,7 +10,7 @@
 
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
-#include "HexCommand.h"
+#include "HexCommandCall.h"
 #include "HexCommandRecorderSubsystem.generated.h"
 
 UCLASS()
@@ -23,7 +23,7 @@ public:
 	virtual void Deinitialize() override;
 
 	// 逻辑侧唯一写入口。**别直接调它** —— 用 HexCommandLog::Record（它会补时间锚与驱动者）。
-	void Record(UHexCommand* Command);
+	void Record(UHexCommandCall* Command);
 
 	UFUNCTION(BlueprintPure, Category = "Replay|Command")
 	int32 GetCommandCount() const { return Commands.Num(); }
@@ -50,7 +50,7 @@ private:
 	// 录制中的指令（内存里存对象，落盘时再渲染成文本行）。
 	// 必须是 UPROPERTY：这些指令对象由本子系统持有，否则会被 GC 回收。
 	UPROPERTY()
-	TArray<TObjectPtr<UHexCommand>> Commands;
+	TArray<TObjectPtr<UHexCommandCall>> Commands;
 
 	// 已经渲染好的文本行（与 Commands 一一对应；只追加，刷盘直接拼，不重排）
 	TArray<FString> Lines;

@@ -9,9 +9,7 @@
 #include "VariantStrategyLog.h"
 #include "HexActionLogSubsystem.h" // 军队行动谱：造兵进谱
 #include "HexOperationLog.h" // 操作谱（纯 debug）：出兵/征兵/易主
-#include "HexCommand.h" // 指令谱（回放用）：指令基类 + 谱入口 HexCommandLog
-#include "HexCommandIssueUnit.h" // 出兵这一种指令
-#include "HexCommandConscript.h" // 征兵这一种指令
+#include "HexCommandCall.h" // 回放记录：一行 HEX_REPLAY_CALL
 #include "MessageSubsystem.h" // 易主播报（玩家可见，事件发生处一行）
 #include "FunctionLibrary/HexMathLibrary.h" // UHexMathLibrary::GetTilesInRange（破城扩散取范围格）
 
@@ -724,13 +722,8 @@ int32 AHexCity::OrderConscript(int32 Amount)
 
 	// 【指令谱】征兵是玩家/AI 的指令：回放要重演"哪座城、征多少"。
 	// 记的是【实际接单量 Accept】（玩家要 100 但额度只给 30 时，重放要的是 30 —— 记意愿会重演出没发生的事）。
-	{
-		UHexCommandConscript* Cmd = HexCommandLog::Make<UHexCommandConscript>(this);
-		Cmd->Amount = Accept;
-		Cmd->CostGold = Cost;   // 只记金：抽丁人口由 Accept × TroopsPerCitizen 推得，回放会自动重算，不必另记
-		Cmd->Detail = FString::Printf(TEXT("征兵%d（扣金%d 抽丁%d）"), Accept, Cost, PopCost);
-		HexCommandLog::Record(this, Cmd);
-	}
+	// 记【实际接单量 Accept】：回放要的是 30 而不是玩家要的 100。
+	HEX_REPLAY_CALL(this, this, Info.OwnerFaction, OrderConscript, Accept);
 
 	return Accept;
 }
@@ -969,22 +962,8 @@ AHexSoldier* AHexCity::IssueUnit(int32 Amount, int32 FoodToSpend, int32 GoldToSp
 
 		// 【指令谱】出兵：回放要重演"哪座城、出多少兵、落在哪一格"。
 		// 主体记【城】（它才是执行这条指令的人，IssueUnit 是城的方法）；新兵与落点分别进 TargetName / TargetCoord。
-		{
-			UHexCommandIssueUnit* Cmd = HexCommandLog::Make<UHexCommandIssueUnit>(this);
-			Cmd->Amount = Amount;
-			// 粮、金**都要记**：它们是调用方传入的出征消耗（城市照章扣），回放要原样喂回去。
-			Cmd->CostFood = FoodNeed;
-			Cmd->CostGold = GoldNeed;
-			Cmd->SpawnAt = SpawnAt;
-			Cmd->SoldierName = Soldier ? Soldier->GetShortName() : FString();
-			// 【2026-10-15】兵种也要记：只喂回"数量 + 钱粮"的话，回放会按**城的默认兵种**重演，
-			// 一旦调用方按次指定了兵种（远程兵），重演出的就是另一局 —— 回放保真没了。
-			// 记**类型短名**而不是类路径：改名 / 挪目录不作废旧谱。
-			Cmd->SoldierType = HexCommandLog::EnumName(Type);
-			Cmd->Detail = FString::Printf(TEXT("%s 出%d兵 -> (%d,%d) 粮%d金%d"),
-				*GetShortName(), Amount, SpawnAt.Q, SpawnAt.R, FoodNeed, GoldNeed);
-			HexCommandLog::Record(this, Cmd);
-		}
+		// 粮、金、兵种都要记：它们是调用方传入的（城自己不会推），回放要原样喂回去。
+		HEX_REPLAY_CALL(this, this, Info.OwnerFaction, IssueUnit, Amount, FoodNeed, GoldNeed, Type);
 
 		UE_LOG(LogVariantStrategy, Log, TEXT("[%s] IssueUnit 成功：出%d兵, 守军 %d→%d, 扣粮%d金%d"),
 			*GetShortName(), Amount, BeforeIssue, GetTroops(), FoodNeed, GoldNeed);

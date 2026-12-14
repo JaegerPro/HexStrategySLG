@@ -151,6 +151,13 @@ public:
 	AHexBuilding* ExecuteBuild(EBuildingType Type, const FHexCoord& AtCoord,
 	                           AHexGarrisonEntity* Builder, AHexCity* OwnerCity = nullptr);
 
+	/**
+	 * 回放入口：建造者与归属城由 BuilderCoord 反查（回放不能存对象指针）。
+	 * 语义与 ExecuteBuild 完全一致 —— 这里只负责"按坐标把指针找回来"。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Build")
+	AHexBuilding* ExecuteBuildAt(EBuildingType Type, const FHexCoord& AtCoord, const FHexCoord& BuilderCoord);
+
 	// 子系统初始化：在此注入默认建筑配置（仅在蓝图未配时），保证建造系统开箱即用
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 

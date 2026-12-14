@@ -1,21 +1,16 @@
 // HexCommandIO.cpp - 指令谱行格式的实现（改格式只改这一个文件）
 //
-// 【结构】两段式，见头文件：
-//   写：一行一个 JSON 对象。字段由反射按 UPROPERTY 自动翻，另加 "type"（类路径）与 "seq"。
-//   读：先看行首是不是 '{'，是则走 JSON（按 type 造对象），否则交给旧谱只读通道。
+// 【结构】写：一行一个 JSON 对象（字段由反射按 UPROPERTY 自动翻，另加 "type" 与 "seq"）。
+//         读：只认 JSON 行；旧 key=value 谱随旧指令族一并删除（认不出就 Verbose 跳过）。
 //
-// ★ 本文件**不认识任何具体指令** —— 这不是风格，是判据："加一种指令 = 加一个文件"这条约束，
-//   正因为这里一个类名都没有，才能被 Saved/runcmd/chk_cmdlayer.ps1 机械地判定（R1）。
-//   旧格式那套"按 kind 建对象 / 按 kind 填字段"集中在 HexCommandLegacyRead.*（临时件，整份可删）。
+// ★ 本文件**不认识任何具体业务** —— 记录/回放机制与玩法之间的唯一接口是"类路径 + 函数名 + 参数袋"。
 
 #include "HexCommandIO.h"
 
-#include "HexCommandLegacyRead.h"           // 旧谱（key=value）只读通道
 #include "JsonObjectConverter.h"            // UStruct ↔ JSON：按 UPROPERTY 自动翻，本文件不认识任何字段
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
-#include "UObject/UObjectHash.h"            // GetDerivedClasses（自检要遍历所有命令类）
 #include "UObject/UnrealType.h"             // TFieldIterator / FProperty（自检要逐字段比对）
 #include "VariantStrategyLog.h"
 
@@ -24,10 +19,7 @@ namespace
 	// "type" 是我们自己起的键（不是字段名）：一处字面量，读写共用。
 	const TCHAR* TypeFieldName = TEXT("type");
 
-	// =======================================================================
-	// 新格式：一行一个 JSON 对象
-	// =======================================================================
-	UHexCommand* ParseJsonLine(const FString& Line)
+	UHexCommandCall* ParseJsonLine(const FString& Line)
 	{
 		TSharedPtr<FJsonObject> Obj;
 		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Line);
@@ -49,13 +41,13 @@ namespace
 		{
 			Class = LoadObject<UClass>(nullptr, *TypePath);
 		}
-		if (!Class || !Class->IsChildOf(UHexCommand::StaticClass()))
+		if (!Class || !Class->IsChildOf(UHexCommandCall::StaticClass()))
 		{
 			UE_LOG(LogVariantStrategy, Warning, TEXT("[指令谱] 认不出这条指令的类型：%s"), *TypePath);
 			return nullptr;
 		}
 
-		UHexCommand* Command = NewObject<UHexCommand>(GetTransientPackage(), Class);
+		UHexCommandCall* Command = NewObject<UHexCommandCall>(GetTransientPackage(), Class);
 		if (!FJsonObjectConverter::JsonObjectToUStruct(Obj.ToSharedRef(), Class, Command))
 		{
 			UE_LOG(LogVariantStrategy, Warning, TEXT("[指令谱] 字段没能填回对象：%s"), *TypePath);
@@ -71,13 +63,13 @@ FString HexCommandIO::FormatHeader(const FString& StartStamp, int32 Seed, int32 
 		*StartStamp, Seed, Count);
 }
 
-FString HexCommandIO::FormatLine(const UHexCommand& Command, int32 Seq)
+FString HexCommandIO::FormatLine(const UHexCommandCall& Command, int32 Seq)
 {
 	// 字段：反射按 UPROPERTY 自动翻（本文件不认识任何字段）
 	TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
 	if (!FJsonObjectConverter::UStructToJsonObject(Command.GetClass(), &Command, Obj))
 	{
-		UE_LOG(LogVariantStrategy, Warning, TEXT("[指令谱] 这条指令转 JSON 失败：%s"), *Command.TypeName());
+		UE_LOG(LogVariantStrategy, Warning, TEXT("[指令谱] 这条指令转 JSON 失败：%s"), *Command.Detail);
 		return FString();
 	}
 
@@ -103,7 +95,6 @@ bool HexCommandIO::ParseHeader(const FString& Line, int32& OutSeed, FString& Out
 	}
 
 	// 头是固定形状（见 FormatHeader），只抓两个值：seed= 与 start=。
-	// 不引通用分词器：那个分词器住在旧谱只读通道里，将来随它一起删；而头属于新格式，得自己活下来。
 	OutSeed = 0;
 	OutStartStamp.Reset();
 
@@ -122,7 +113,7 @@ bool HexCommandIO::ParseHeader(const FString& Line, int32& OutSeed, FString& Out
 	return true;
 }
 
-UHexCommand* HexCommandIO::ParseLine(const FString& Line)
+UHexCommandCall* HexCommandIO::ParseLine(const FString& Line)
 {
 	// 注释行 / 空行不是数据行（调用方按 nullptr 跳过）
 	if (Line.IsEmpty() || Line.StartsWith(TEXT("#")))
@@ -131,65 +122,53 @@ UHexCommand* HexCommandIO::ParseLine(const FString& Line)
 	}
 	if (Line.StartsWith(TEXT("{")))
 	{
-		return ParseJsonLine(Line);                    // 新格式
+		return ParseJsonLine(Line);
 	}
-	return HexCommandLegacyRead::ParseLine(Line);      // 旧 key=value（基线谱，只读通道）
+
+	// 旧 key=value 谱（2026-09 之前）随旧指令族一起删除：这类行按 Verbose 跳过（老 fixture 会成片出现，不该刷 Warning）。
+	// 只有"看起来是 JSON 却认不出类型"才是真问题（上面那两处 Warning）。
+	UE_LOG(LogVariantStrategy, Verbose, TEXT("[指令谱] 跳过非 JSON 行：%s"), *Line.Left(120));
+	return nullptr;
 }
 
 FString HexCommandIO::SelfCheckRoundTrip()
 {
 	FString Failures;
 
-	// 遍历"所有命令子类"：不用维护清单 —— 加一种命令自动进检查（这一点和"加类型不改公共代码"是一体的）
-	TArray<UClass*> CommandClasses;
-	GetDerivedClasses(UHexCommand::StaticClass(), CommandClasses, /*bRecursive=*/true);
+	// 只有一种指令了，所以不再遍历子类：造一条空指令走一趟 写 → 读 → 逐字段比对。
+	UHexCommandCall* Original = NewObject<UHexCommandCall>(GetTransientPackage());
 
-	for (UClass* Class : CommandClasses)
+	const FString Line = FormatLine(*Original, 0);
+	if (Line.IsEmpty())
 	{
-		if (!Class || Class->HasAnyClassFlags(CLASS_Abstract))
+		return TEXT("write-failed; ");
+	}
+
+	UHexCommandCall* Reloaded = ParseLine(Line);
+	if (!Reloaded)
+	{
+		return TEXT("read-failed; ");
+	}
+
+	// ④ 逐字段比对：反射列得出的字段，值必须一模一样
+	int32 PropCount = 0;
+	for (TFieldIterator<FProperty> Prop(UHexCommandCall::StaticClass()); Prop; ++Prop)
+	{
+		++PropCount;
+		if (!Prop->Identical_InContainer(Original, Reloaded))
 		{
-			continue;
+			Failures += FString::Printf(TEXT("%s:mismatch; "), *Prop->GetName());
 		}
+	}
 
-		UHexCommand* Original = NewObject<UHexCommand>(GetTransientPackage(), Class);
-
-		// ① 写得出去吗
-		const FString Line = FormatLine(*Original, 0);
-		if (Line.IsEmpty())
+	// ⑤ 写出几个键 vs 类里有几个字段：数量不等 = 有字段被静默漏掉（最危险的一类错，不报错只少一列）
+	TSharedPtr<FJsonObject> Obj;
+	if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Line), Obj) && Obj.IsValid())
+	{
+		const int32 WrittenCount = Obj->Values.Num() - 2;   // 减掉 IO 自己加的 type 与 seq
+		if (WrittenCount != PropCount)
 		{
-			Failures += FString::Printf(TEXT("%s:write-failed; "), *Class->GetName());
-			continue;
-		}
-
-		// ② 读得回来吗（类型对不对）
-		UHexCommand* Reloaded = ParseLine(Line);
-		if (!Reloaded || Reloaded->GetClass() != Class)
-		{
-			Failures += FString::Printf(TEXT("%s:read-failed; "), *Class->GetName());
-			continue;
-		}
-
-		// ③ 逐字段比对：反射列得出的字段，值必须一模一样
-		int32 PropCount = 0;
-		for (TFieldIterator<FProperty> Prop(Class); Prop; ++Prop)
-		{
-			++PropCount;
-			if (!Prop->Identical_InContainer(Original, Reloaded))
-			{
-				Failures += FString::Printf(TEXT("%s.%s:mismatch; "), *Class->GetName(), *Prop->GetName());
-			}
-		}
-
-		// ④ 写出几个键 vs 类里有几个字段：数量不等 = 有字段被静默漏掉（最危险的一类错，不报错只少一列）
-		TSharedPtr<FJsonObject> Obj;
-		if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Line), Obj) && Obj.IsValid())
-		{
-			const int32 WrittenCount = Obj->Values.Num() - 2;   // 减掉 IO 自己加的 type 与 seq
-			if (WrittenCount != PropCount)
-			{
-				Failures += FString::Printf(TEXT("%s:field-count %d-in-class %d-written; "),
-					*Class->GetName(), PropCount, WrittenCount);
-			}
+			Failures += FString::Printf(TEXT("field-count %d-in-class %d-written; "), PropCount, WrittenCount);
 		}
 	}
 

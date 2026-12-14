@@ -567,6 +567,14 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Soldier|Mission")
     void SetMission(const FHexMission& InMission);
 
+    /**
+     * 回放入口：只收"事实"（任务类型 / 目标坐标 / 建筑类型 / 策略），目标实体按规则 + 目标坐标在内部反查。
+     * 为什么不直接复用 SetMission：它收 FHexMission，里面的 TargetEntity 是对象指针，跨进程无法重建。
+     */
+    UFUNCTION()
+    void ReplayOrder(EHexMissionType Type, const FHexCoord& TargetCoord, EBuildingType BuildType,
+                     const FHexArmyPolicy& Policy);
+
     /** 清除任务（到站完成 / 取消时调用，重置回默认 Idle 待命） */
     // 只有 C++ 调用（ArmySubsystem 结算 / HexCity::CaptureCity），蓝图 0 命中 → 不暴露给蓝图。
     UFUNCTION()
@@ -693,6 +701,7 @@ public:
      *   "忘了记进谱"的机会（姿态就这么丢过一次，2026-09-21 查出）。收成一个口后，加一维只是加一个字段。
      * ⚠ 必须在 SetMission 之后调用（SetMission 会用新 mission 整体覆盖）。
      */
+    UFUNCTION()
     void ApplyPolicy(const FHexArmyPolicy& NewPolicy);
 
     /** 设置作战姿态（ApplyPolicy 的薄封装）。C++ 侧敌方 AI 行动、蓝图侧 UI 都走这里。 */

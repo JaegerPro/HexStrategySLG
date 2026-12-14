@@ -153,7 +153,7 @@ bool UHexCommandPlayerSubsystem::BeginPlayback(const FString& InFilePath, int32 
 			continue;
 		}
 		// 一行一条指令：认不出的行返回 nullptr，跳过即可（解析器自己会记 Warning）
-		if (UHexCommand* Command = HexCommandIO::ParseLine(Line))
+		if (UHexCommandCall* Command = HexCommandIO::ParseLine(Line))
 		{
 			Commands.Add(Command);
 		}
@@ -310,7 +310,7 @@ void UHexCommandPlayerSubsystem::StepTick(float DeltaTime)
 	// 把"已经到点"的指令执行完（同一节拍内按文件顺序 = 录制时的顺序）
 	while (PlayIndex < Commands.Num() && IsDue(*Commands[PlayIndex], *TurnSys) && bPlaying)
 	{
-		UHexCommand* Command = Commands[PlayIndex];
+		UHexCommandCall* Command = Commands[PlayIndex];
 		if (Command && (Command->Faction == EHexFaction::Player || bInjectAIFactions))
 		{
 			// 一句话喂回：挑哪个实现由虚函数表办（本文件不认识任何指令种类）。
@@ -379,7 +379,7 @@ void UHexCommandPlayerSubsystem::StepTick(float DeltaTime)
 	TurnSys->SkipSubTurn();
 }
 
-bool UHexCommandPlayerSubsystem::IsDue(const UHexCommand& Command, const UTurnSubsystem& TurnSys)
+bool UHexCommandPlayerSubsystem::IsDue(const UHexCommandCall& Command, const UTurnSubsystem& TurnSys)
 {
 	// (turn, sub) 字典序：录的时候是"第几回合的第几个小回合"，重演时按同一坐标对齐
 	if (Command.Turn != TurnSys.GetTurnCount())

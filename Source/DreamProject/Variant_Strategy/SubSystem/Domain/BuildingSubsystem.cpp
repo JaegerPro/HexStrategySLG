@@ -8,10 +8,10 @@
 #include "HexGarrisonEntity.h" // AHexGarrisonEntity（建造者钱粮接口）
 #include "HexActionLogSubsystem.h" // 军队行动谱：建造进谱
 #include "HexOperationLog.h" // 操作谱（纯 debug）：谁下令造了什么
-#include "HexCommand.h"        // 指令谱（回放用）：指令基类 + 谱入口 HexCommandLog
-#include "HexCommandBuild.h"   // 建造这一种指令（字段 + 它自己的"喂回"）
+#include "HexCommandCall.h"    // 回放记录：一行 HEX_REPLAY_CALL
 #include "HexBuilding.h"       // AHexBuilding（Cast 落子结果）
 #include "HexCity.h"           // AHexCity::GetHexCoord / GetShortName（城造的地块判据：OwnerCity 非空时读它的区域）
+#include "VariantStrategyLog.h" // LogVariantStrategy
 
 
 bool UBuildingSubsystem::GetBuildablesFor(EHexContentType ContentType, TArray<EBuildingType>& OutTypes) const
@@ -459,17 +459,23 @@ AHexBuilding* UBuildingSubsystem::ExecuteBuild(EBuildingType Type, const FHexCoo
 
 	// 【指令谱】建造：回放要重演"谁在哪一格造了什么"。
 	// 建筑类型记【枚举名】而不是枚举值：以后增删枚举值，旧文件仍能按名字回查，不会错位。
-	{
-		UHexCommandBuild* Cmd = HexCommandLog::Make<UHexCommandBuild>(Builder);
-		Cmd->AtCoord = AtCoord;
-		Cmd->BuildType = Type;
-		Cmd->BuildingName = Building ? Building->GetShortName() : FString();
-		Cmd->Detail = FString::Printf(TEXT("建造 %s @(%d,%d) 建造者=%s"),
-			*BuildInfo.DisplayName.ToString(), AtCoord.Q, AtCoord.R, *Builder->GetShortName());
-		HexCommandLog::Record(this, Cmd);
-	}
+	// 建造者记坐标（回放按坐标找回它，并自带宽窄：城造归城、军队造无主）。
+	HEX_REPLAY_CALL(this, this, Builder->Info.OwnerFaction, ExecuteBuildAt, Type, AtCoord, Builder->GetHexCoord());
 
 	// 回填建筑数据 + 绑定归属城（SetupBuilding 内部会 RegisterBuilding 进 OwnedBuildings；OwnerCity 可为空）
 	Building->SetupBuilding(Type, OwnerCity, BuildInfo.BuildTurns);
 	return Building;
+}
+
+AHexBuilding* UBuildingSubsystem::ExecuteBuildAt(EBuildingType Type, const FHexCoord& AtCoord, const FHexCoord& BuilderCoord)
+{
+	UHexMapSubsystem* MapSys = GetWorld() ? GetWorld()->GetSubsystem<UHexMapSubsystem>() : nullptr;
+	AHexGarrisonEntity* Builder = MapSys ? Cast<AHexGarrisonEntity>(MapSys->GetEntityAt(BuilderCoord)) : nullptr;
+	if (!Builder)
+	{
+		UE_LOG(LogVariantStrategy, Warning, TEXT("[建造] 回放：(%d,%d) 上没有建造者，跳过"),
+			BuilderCoord.Q, BuilderCoord.R);
+		return nullptr;
+	}
+	return ExecuteBuild(Type, AtCoord, Builder, Cast<AHexCity>(Builder));
 }

@@ -45,7 +45,7 @@ void UHexCommandRecorderSubsystem::Deinitialize()
 	Super::Deinitialize();
 }
 
-void UHexCommandRecorderSubsystem::Record(UHexCommand* Command)
+void UHexCommandRecorderSubsystem::Record(UHexCommandCall* Command)
 {
 	if (!bRecording || !Command)
 	{

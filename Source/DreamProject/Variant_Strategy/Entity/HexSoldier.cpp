@@ -11,11 +11,7 @@
 #include "DiplomacySubsystem.h" // 阵营敌对判定 IsHostileFaction
 #include "HexActionLogSubsystem.h" // 军队行动谱：写谱目标
 #include "HexOperationLog.h" // 操作谱（纯 debug）：记录玩家/AI 下的令
-#include "HexCommand.h" // 指令谱（回放用）：指令基类 + 谱入口 HexCommandLog
-#include "HexCommandOrder.h" // 下令这一种指令（字段 + 它自己的"喂回"）
-#include "HexCommandAbortMission.h" // 撤令清路这一种指令
-#include "HexCommandSetPolicy.h" // 途中改军队策略（姿态 / 遇敌处置）这一种指令
-#include "HexCommandOccupyRegion.h" // 占领脚下区域这一种指令
+#include "HexCommandCall.h" // 回放记录：一行 HEX_REPLAY_CALL（不再需要每种指令一个类）
 #include "MessageSubsystem.h" // 断粮战报（补给线被切断/恢复时提示玩家）
 #include "ConfigInject.h"     // 兵种表（[SoldierTypes] 段）：兵种类型 → 蓝图类
 #include "UObject/UObjectGlobals.h" // StaticLoadClass
@@ -1437,21 +1433,14 @@ void AHexSoldier::SetMission(const FHexMission& InMission)
 	//      回放按"逐个 AddPathPoint + SetMission"重演，即可复现同一条路线；
 	//   ③ 位置在扣书之后：命令书耗尽被拒的指令不会进谱，保证"进谱的指令 = 真的生效过的指令"。
 	{
-		UHexCommandOrder* Cmd = HexCommandLog::Make<UHexCommandOrder>(this);
-		Cmd->MissionType = InMission.Type;
-		// 目标格记**解析后**的那个：★ 理由见 UHexCommandOrder::TargetCoord 的注释（写错这一格，回放会去错地方）。
-		Cmd->TargetCoord = InMission.TargetEntity ? InMission.TargetEntity->GetHexCoord() : InMission.TargetCoord;
-		Cmd->TargetName = InMission.TargetEntity ? InMission.TargetEntity->GetShortName() : FString();
-		Cmd->BuildType = InMission.BuildType;
-		Cmd->Waypoints = preWaypoint;
-		// 军队策略：随命令落盘 → 回放才能注入（蓝图/单位上的状态回放拿不到，这条是 2026-09-17 的教训）
-		Cmd->Policy = InMission.Policy;
-		// Detail 与上面的操作谱同源，但枚举用短名（"EnterCity"而非"EHexMissionType::EnterCity"）：
-		// 两边写法一致才不会看串。
-		Cmd->Detail = FString::Printf(TEXT("任务=%s 目标=(%d,%d)%s"),
-			*HexCommandLog::EnumName(InMission.Type), Cmd->TargetCoord.Q, Cmd->TargetCoord.R,
-			InMission.TargetEntity ? *FString::Printf(TEXT(" 目标实体=%s"), *Cmd->TargetName) : TEXT(""));
-		HexCommandLog::Record(this, Cmd);
+		// 路线：逐个记中转点（AddPathPoint 只登记不移动，回放照做即可复现同一条路线）。
+		for (const FHexCoord& WP : preWaypoint)
+		{
+			HEX_REPLAY_CALL(this, this, Info.OwnerFaction, AddPathPoint, WP);
+		}
+		// 目标格记**解析后**的那个；目标实体不记指针，回放按 (规则 + 目标坐标) 在 ReplayOrder 内反查。
+		const FHexCoord GoalCoord = InMission.TargetEntity ? InMission.TargetEntity->GetHexCoord() : InMission.TargetCoord;
+		HEX_REPLAY_CALL(this, this, Info.OwnerFaction, ReplayOrder, InMission.Type, GoalCoord, InMission.BuildType, InMission.Policy);
 	}
 
 	// 下令进谱：只记真实指令（Idle = 撤令，不占谱，否则每回合刷屏）。
@@ -1513,11 +1502,7 @@ void AHexSoldier::AbortMission()
 	// 【指令谱】撤令也是一条指令：回放若不重演它，兵会继续走上次那条路，后面全歪。
 	// 自动触发的撤令（目标失效 / 防追击）也记在这里 —— 它们是状态的确定性函数，重放会同样触发，
 	// 多喂一次是无害的幂等操作；Driver 栏能区分"玩家撤令"还是"自动撤令"。
-	{
-		UHexCommandAbortMission* Cmd = HexCommandLog::Make<UHexCommandAbortMission>(this);
-		Cmd->Detail = TEXT("撤令并清空路线");
-		HexCommandLog::Record(this, Cmd);
-	}
+	HEX_REPLAY_CALL(this, this, Info.OwnerFaction, AbortMission);
 }
 
 EMissionTargetState AHexSoldier::ValidateMissionTarget() const
@@ -1765,6 +1750,24 @@ void AHexSoldier::ExecuteAttack(AHexEntity* Target)
 
 // ========== AI 策略（作战姿态）==========
 
+void AHexSoldier::ReplayOrder(EHexMissionType Type, const FHexCoord& TargetCoord, EBuildingType BuildType,
+                              const FHexArmyPolicy& Policy)
+{
+	FHexMission Mission;
+	Mission.Type = Type;
+	Mission.TargetCoord = TargetCoord;
+	Mission.BuildType = BuildType;
+	Mission.Policy = Policy;
+
+	// 实体型任务的目标由规则 + 坐标反查（录制时存的是坐标，不存指针）
+	if (GetMissionRule(Type).HasEntityTarget())
+	{
+		UHexMapSubsystem* MapSys = GetWorld() ? GetWorld()->GetSubsystem<UHexMapSubsystem>() : nullptr;
+		Mission.TargetEntity = MapSys ? MapSys->GetEntityAt(TargetCoord) : nullptr;
+	}
+	SetMission(Mission);
+}
+
 void AHexSoldier::ApplyPolicy(const FHexArmyPolicy& NewPolicy)
 {
     // 唯一写口：整套策略一次写进当前命令（只改策略，不动任务/路线——它只影响 ShouldRetreat 与遇敌处置）。
@@ -1776,13 +1779,7 @@ void AHexSoldier::ApplyPolicy(const FHexArmyPolicy& NewPolicy)
     //   ⇒ 之后改的那部分，谱里从来没有 → 回放与原局不是同一局。
     //   记**整份快照**而不是"改了哪一项"：回放端只认结果；加一维（阵型/掠夺…）这里也不用动。
     //   位置在赋值之后：没生效的调用不进谱（与 Order 那条"进谱的指令 = 真生效过的指令"同规矩）。
-    {
-        UHexCommandSetPolicy* Cmd = HexCommandLog::Make<UHexCommandSetPolicy>(this);
-        Cmd->Policy = NewPolicy;
-        Cmd->Detail = FString::Printf(TEXT("策略：弱=%s 遇敌=%s"),
-            *HexCommandLog::EnumName(NewPolicy.OnWeak), *HexCommandLog::EnumName(NewPolicy.Engage));
-        HexCommandLog::Record(this, Cmd);
-    }
+    HEX_REPLAY_CALL(this, this, Info.OwnerFaction, ApplyPolicy, NewPolicy);
 }
 
 void AHexSoldier::SetCombatStance(EHexCombatStance NewStance)
@@ -1834,10 +1831,7 @@ void AHexSoldier::OccupyRegion(int32 RegionId)
     }
 
     // 记谱：唯一记录点就在这个收口里（玩家 UI / 以后的 AI 都走它）。
-    UHexCommandOccupyRegion* Cmd = HexCommandLog::Make<UHexCommandOccupyRegion>(this);
-    Cmd->RegionId = RegionId;
-    Cmd->Detail = FString::Printf(TEXT("占领区域 %d（%d 格）"), RegionId, Changed);
-    HexCommandLog::Record(this, Cmd);
+    HEX_REPLAY_CALL(this, this, Info.OwnerFaction, OccupyRegion, RegionId);
 }
 
 bool AHexSoldier::ShouldRetreat() const

@@ -15,7 +15,7 @@
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "Tickable.h"          // FTickableGameObject：按帧推进（不能 while 死等 AI）
-#include "HexCommand.h"
+#include "HexCommandCall.h"
 #include "HexCommandPlayerSubsystem.generated.h"
 
 class UTurnSubsystem;   // IsDue 的形参类型（此处只需前向声明）
@@ -69,7 +69,7 @@ private:
 	void StepTick(float DeltaTime);
 
 	// 这条指令到点了吗：(turn, sub) 字典序比较 —— 录的时候是"第几回合的第几个小回合"
-	static bool IsDue(const UHexCommand& Command, const UTurnSubsystem& TurnSys);
+	static bool IsDue(const UHexCommandCall& Command, const UTurnSubsystem& TurnSys);
 
 	void Finish(bool bSucceeded, const FString& Why);
 
@@ -77,7 +77,7 @@ private:
 
 	// 本局要重演的指令。必须是 UPROPERTY：这些对象由本子系统持有，否则会被 GC 回收。
 	UPROPERTY()
-	TArray<TObjectPtr<UHexCommand>> Commands;
+	TArray<TObjectPtr<UHexCommandCall>> Commands;
 
 	int32 PlayIndex = 0;
 	int32 TargetTurn = 0;      // 文件里最后一条指令所在回合：跑到它就算跑完
